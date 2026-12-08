@@ -1,0 +1,14 @@
+# .NET build artifacts
+bin/
+obj/
+dist/
+dist-latest/
+dist-single/
+.vs/
+*.user
+*.suo
+
+# Local caches
+.appdata/
+.localappdata/
+.nuget/

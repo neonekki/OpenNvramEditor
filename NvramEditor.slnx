@@ -1,0 +1,9 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/NvramEditor.Core/NvramEditor.Core.csproj" />
+    <Project Path="src/NvramEditor/NvramEditor.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/NvramEditor.Tests/NvramEditor.Tests.csproj" />
+  </Folder>
+</Solution>
