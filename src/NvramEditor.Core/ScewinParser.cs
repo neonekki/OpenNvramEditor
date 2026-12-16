@@ -15,10 +15,11 @@ public static partial class ScewinParser
         "Width",
         "BIOS Default",
         "Options",
-        "Value"
+        "Value",
+        "Map String"
     ];
 
-    [GeneratedRegex(@"^(?<key>[A-Za-z ]+?)(?<sep>\s*=\s*)(?<rest>.*)$")]
+    [GeneratedRegex(@"^(?<key>[A-Za-z][A-Za-z0-9 ]*?)(?<sep>\s*=\s*)(?<rest>.*)$")]
     private static partial Regex KeyValueRegex();
 
     [GeneratedRegex(@"^(?<lead>\s*)(?<marker>[*=]?)(?<space>\s*)\[(?<code>[0-9A-Fa-f]+)\](?<label>.*?)(?<comment>\s*//.*)?$")]
@@ -27,15 +28,56 @@ public static partial class ScewinParser
     [GeneratedRegex(@"^(?<val>.*?)(?<comment>\s+//.*|\t//.*)?$")]
     private static partial Regex TrailingCommentRegex();
 
+    [GeneratedRegex(@"^HIICrc32\s*=\s*(?<crc>\S+)", RegexOptions.IgnoreCase)]
+    private static partial Regex HiiCrcRegex();
+
     public static NvramDocument ParseFile(string filePath)
     {
-        var rawText = File.ReadAllText(filePath, Encoding.UTF8);
-        var doc = Parse(rawText);
+        var bytes = File.ReadAllBytes(filePath);
+        var (encoding, encodingName, rawText) = DecodeBytesLosslessly(bytes);
+        var doc = Parse(rawText, encoding, encodingName);
         doc.FilePath = filePath;
         return doc;
     }
 
-    public static NvramDocument Parse(string content)
+    private static (Encoding Encoding, string DisplayName, string Text) DecodeBytesLosslessly(byte[] bytes)
+    {
+        // UTF-8 BOM
+        if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
+        {
+            var enc = new UTF8Encoding(encoderShouldEmitUTF8Identifier: true);
+            return (enc, "UTF-8 BOM", enc.GetString(bytes, 3, bytes.Length - 3));
+        }
+
+        // UTF-16 LE BOM
+        if (bytes.Length >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE)
+        {
+            var enc = new UnicodeEncoding(bigEndian: false, byteOrderMark: true);
+            return (enc, "UTF-16 LE", enc.GetString(bytes, 2, bytes.Length - 2));
+        }
+
+        // UTF-16 BE BOM
+        if (bytes.Length >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF)
+        {
+            var enc = new UnicodeEncoding(bigEndian: true, byteOrderMark: true);
+            return (enc, "UTF-16 BE", enc.GetString(bytes, 2, bytes.Length - 2));
+        }
+
+        // Try strict UTF-8 without BOM
+        try
+        {
+            var strictUtf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+            var text = strictUtf8.GetString(bytes);
+            return (new UTF8Encoding(encoderShouldEmitUTF8Identifier: false), "UTF-8", text);
+        }
+        catch (DecoderFallbackException)
+        {
+            // Fall back to Latin1 for lossless 1:1 byte preservation on legacy ANSI SCEWIN dumps
+            return (Encoding.Latin1, "ANSI/Latin1", Encoding.Latin1.GetString(bytes));
+        }
+    }
+
+    public static NvramDocument Parse(string content, Encoding? encoding = null, string? encodingName = null)
     {
         var lineEnding = content.Contains("\r\n", StringComparison.Ordinal) ? "\r\n" : "\n";
         var hasTrailingNewline = content.EndsWith('\n');
@@ -49,7 +91,9 @@ public static partial class ScewinParser
         var doc = new NvramDocument
         {
             LineEnding = lineEnding,
-            HasTrailingNewline = hasTrailingNewline
+            HasTrailingNewline = hasTrailingNewline,
+            FileEncoding = encoding ?? new UTF8Encoding(encoderShouldEmitUTF8Identifier: false),
+            EncodingDisplayName = encodingName ?? "UTF-8"
         };
         doc.RawLines.AddRange(lineList);
 
@@ -62,18 +106,26 @@ public static partial class ScewinParser
             var line = lineList[i];
             var trimmed = line.Trim();
 
-            if (current is null && !IsKeyLine(line, out var firstKey, out _) )
+            if (current is null)
             {
-                if (trimmed.Length > 0)
-                    headerLines.Add(trimmed);
-                continue;
+                var crcMatch = HiiCrcRegex().Match(trimmed);
+                if (crcMatch.Success)
+                {
+                    doc.HiiCrc32 = crcMatch.Groups["crc"].Value;
+                }
+
+                if (!IsKnownKeyLine(line, out _, out _))
+                {
+                    if (trimmed.Length > 0)
+                        headerLines.Add(trimmed);
+                    continue;
+                }
             }
 
             if (trimmed.Length == 0)
             {
                 if (current is not null)
                 {
-                    current.EndLineIndex = i - 1;
                     activeMultiLineField = null;
                 }
                 continue;
@@ -92,7 +144,6 @@ public static partial class ScewinParser
                 {
                     if (current is not null)
                     {
-                        current.EndLineIndex = i - 1;
                         FinalizeQuestion(current);
                         doc.Questions.Add(current);
                     }
@@ -132,6 +183,9 @@ public static partial class ScewinParser
                     case "BIOS Default":
                         current.BiosDefault = StripTrailingComment(rest).Trim();
                         break;
+                    case "Map String":
+                        current.MapString = StripTrailingComment(rest).Trim();
+                        break;
                     case "Options":
                         current.Kind = NvramQuestionKind.Options;
                         activeMultiLineField = "Options";
@@ -148,23 +202,34 @@ public static partial class ScewinParser
             }
             else if (current is not null)
             {
-                current.EndLineIndex = i;
                 if (activeMultiLineField == "Options")
                 {
-                    TryAddOption(current, i, line, isFirstLine: false);
+                    if (TryAddOption(current, i, line, isFirstLine: false))
+                    {
+                        current.EndLineIndex = i;
+                    }
                 }
                 else if (activeMultiLineField == "Help String")
                 {
-                    current.HelpString = string.IsNullOrEmpty(current.HelpString)
-                        ? trimmed
-                        : $"{current.HelpString}\n{trimmed}";
+                    // Avoid accidentally absorbing an unknown "Key = Value" field line into Help String
+                    if (!line.StartsWith(' ') && !line.StartsWith('\t') && IsKeyLine(line, out _, out _))
+                    {
+                        activeMultiLineField = null;
+                        current.EndLineIndex = i;
+                    }
+                    else
+                    {
+                        current.EndLineIndex = i;
+                        current.HelpString = string.IsNullOrEmpty(current.HelpString)
+                            ? trimmed
+                            : $"{current.HelpString}\n{trimmed}";
+                    }
                 }
             }
         }
 
         if (current is not null)
         {
-            current.EndLineIndex = lineList.Length - 1;
             FinalizeQuestion(current);
             doc.Questions.Add(current);
         }
@@ -214,11 +279,11 @@ public static partial class ScewinParser
         return false;
     }
 
-    private static void TryAddOption(NvramQuestion question, int lineIndex, string text, bool isFirstLine)
+    private static bool TryAddOption(NvramQuestion question, int lineIndex, string text, bool isFirstLine)
     {
         var match = OptionLineRegex().Match(text);
         if (!match.Success)
-            return;
+            return false;
 
         var marker = match.Groups["marker"].Value;
         var isSelected = marker == "*";
@@ -234,6 +299,7 @@ public static partial class ScewinParser
             IsSelected = isSelected,
             OriginalIsSelected = isSelected
         });
+        return true;
     }
 
     private static void FinalizeQuestion(NvramQuestion question)

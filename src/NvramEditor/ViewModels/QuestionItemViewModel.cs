@@ -5,18 +5,22 @@ using NvramEditor.Core;
 
 namespace NvramEditor.ViewModels;
 
+public sealed record QuestionStateSnapshot(string? SelectedOptionCode, string Value);
+
 public sealed class OptionItemViewModel : INotifyPropertyChanged
 {
     private readonly NvramOption _model;
     private readonly Action<OptionItemViewModel> _onSelected;
 
-    public OptionItemViewModel(NvramOption model, Action<OptionItemViewModel> onSelected)
+    public OptionItemViewModel(NvramOption model, string groupName, Action<OptionItemViewModel> onSelected)
     {
         _model = model;
+        GroupName = groupName;
         _onSelected = onSelected;
     }
 
     public NvramOption Model => _model;
+    public string GroupName { get; }
     public string Code => _model.Code;
     public string Label => _model.Label;
     public string DisplayText => _model.DisplayText;
@@ -28,11 +32,14 @@ public sealed class OptionItemViewModel : INotifyPropertyChanged
         set
         {
             if (_model.IsSelected == value) return;
-            _model.IsSelected = value;
-            OnPropertyChanged();
             if (value)
             {
                 _onSelected(this);
+            }
+            else
+            {
+                _model.IsSelected = false;
+                OnPropertyChanged();
             }
         }
     }
@@ -51,24 +58,38 @@ public sealed class QuestionItemViewModel : INotifyPropertyChanged
 {
     private readonly NvramQuestion _model;
     private readonly NvramDocument _doc;
-    private readonly Action _onChanged;
+    private readonly Action<QuestionItemViewModel, QuestionStateSnapshot, QuestionStateSnapshot, string> _onEditCommitted;
+    private readonly Action<QuestionItemViewModel> _onPinToggled;
+    private bool _isPinned;
+    private bool _suppressEditRecording;
 
-    public QuestionItemViewModel(NvramQuestion model, NvramDocument doc, Action onChanged)
+    public QuestionItemViewModel(
+        NvramQuestion model,
+        NvramDocument doc,
+        bool isPinned,
+        Action<QuestionItemViewModel, QuestionStateSnapshot, QuestionStateSnapshot, string> onEditCommitted,
+        Action<QuestionItemViewModel> onPinToggled)
     {
         _model = model;
         _doc = doc;
-        _onChanged = onChanged;
+        _isPinned = isPinned;
+        _onEditCommitted = onEditCommitted;
+        _onPinToggled = onPinToggled;
 
+        var groupName = $"OptGrp_{model.Index}";
         Options = new ObservableCollection<OptionItemViewModel>(
-            model.Options.Select(o => new OptionItemViewModel(o, OnOptionSelected)));
+            model.Options.Select(o => new OptionItemViewModel(o, groupName, OnOptionSelected)));
     }
 
     public NvramQuestion Model => _model;
+    public string UniqueKey => _model.UniqueKey;
     public string SetupQuestion => string.IsNullOrWhiteSpace(_model.SetupQuestion) ? "(Unnamed Setting)" : _model.SetupQuestion;
     public string HelpString => string.IsNullOrWhiteSpace(_model.HelpString) ? "No help string provided in nvram.txt." : _model.HelpString;
     public string Token => _model.Token;
     public string Offset => _model.Offset;
     public string Width => _model.Width;
+    public string MapString => _model.MapString;
+    public bool HasMapString => !string.IsNullOrWhiteSpace(_model.MapString);
     public string BiosDefault => string.IsNullOrWhiteSpace(_model.BiosDefault) ? "-" : _model.BiosDefault;
     public string LineRange => $"L{_model.StartLineIndex + 1}–L{_model.EndLineIndex + 1}";
     public NvramQuestionKind Kind => _model.Kind;
@@ -77,8 +98,23 @@ public sealed class QuestionItemViewModel : INotifyPropertyChanged
     public bool IsReadOnlyKind => _model.Kind == NvramQuestionKind.ReadOnlyOrUnknown;
     public bool HasDuplicateName => _model.HasDuplicateName;
     public bool IsModified => _model.IsModified;
+    public bool IsDifferentFromBiosDefault => _model.IsDifferentFromBiosDefault;
+    public bool HasValidBiosDefault => _model.HasValidBiosDefault;
+    public bool CanResetToBiosDefault => _model.HasValidBiosDefault && _model.IsDifferentFromBiosDefault;
     public string CurrentDisplayValue => _model.CurrentDisplayValue;
     public string OriginalDisplayValue => _model.OriginalDisplayValue;
+
+    public bool IsPinned
+    {
+        get => _isPinned;
+        set
+        {
+            if (_isPinned == value) return;
+            _isPinned = value;
+            OnPropertyChanged();
+            _onPinToggled(this);
+        }
+    }
 
     public ObservableCollection<OptionItemViewModel> Options { get; }
 
@@ -88,109 +124,107 @@ public sealed class QuestionItemViewModel : INotifyPropertyChanged
         set
         {
             if (string.Equals(_model.CurrentValue, value, StringComparison.Ordinal)) return;
+            var before = CaptureSnapshot();
             _model.CurrentValue = value;
-            NotifyStateChanged();
+            var after = CaptureSnapshot();
+            NotifyAllStateChanged();
+            if (!_suppressEditRecording)
+            {
+                _onEditCommitted(this, before, after, $"Edit '{SetupQuestion}'");
+            }
         }
     }
 
-    public string RawPreview
-    {
-        get
-        {
-            var start = Math.Max(0, _model.StartLineIndex);
-            var end = Math.Min(_doc.RawLines.Count - 1, _model.EndLineIndex);
-            if (end < start) return string.Empty;
+    public string? ValueSummaryText => _model.ValidateCurrentValue().SummaryText;
+    public string? ValueWarningText => _model.ValidateCurrentValue().WarningText;
+    public bool HasValueSummary => !string.IsNullOrWhiteSpace(ValueSummaryText);
+    public bool HasValueWarning => !string.IsNullOrWhiteSpace(ValueWarningText);
 
-            var previewLines = new List<string>(end - start + 1);
-            for (var i = start; i <= end; i++)
+    public string RawPreview => ScewinWriter.FormatQuestionPreview(_doc, _model);
+
+    public QuestionStateSnapshot CaptureSnapshot()
+    {
+        var selectedCode = _model.Options.FirstOrDefault(o => o.IsSelected)?.Code;
+        return new QuestionStateSnapshot(selectedCode, _model.CurrentValue);
+    }
+
+    public void ApplySnapshotSilently(QuestionStateSnapshot snapshot)
+    {
+        _suppressEditRecording = true;
+        try
+        {
+            if (_model.Kind == NvramQuestionKind.Options)
             {
-                var line = _doc.RawLines[i];
-                if (_model.IsModified)
+                foreach (var opt in _model.Options)
                 {
-                    if (_model.Kind == NvramQuestionKind.Options)
-                    {
-                        var opt = _model.Options.FirstOrDefault(o => o.LineIndex == i);
-                        if (opt is not null)
-                        {
-                            line = FormatOptionPreviewLine(line, opt);
-                        }
-                    }
-                    else if (_model.Kind == NvramQuestionKind.NumericOrValue && _model.ValueLineIndex == i)
-                    {
-                        line = FormatValuePreviewLine(line, _model.CurrentValue);
-                    }
+                    opt.IsSelected = snapshot.SelectedOptionCode is not null &&
+                                     string.Equals(opt.Code, snapshot.SelectedOptionCode, StringComparison.OrdinalIgnoreCase);
                 }
-                previewLines.Add(line);
             }
-            return string.Join(Environment.NewLine, previewLines);
-        }
-    }
-
-    private static string FormatOptionPreviewLine(string line, NvramOption opt)
-    {
-        if (opt.IsFirstLine)
-        {
-            var eqIdx = line.IndexOf('=');
-            if (eqIdx >= 0)
+            else if (_model.Kind == NvramQuestionKind.NumericOrValue)
             {
-                var before = line[..(eqIdx + 1)];
-                var after = line[(eqIdx + 1)..].TrimStart();
-                if (after.StartsWith('*') || after.StartsWith('='))
-                    after = after[1..];
-                return opt.IsSelected ? $"{before}*{after}" : $"{before}{after}";
+                _model.CurrentValue = snapshot.Value;
             }
+
+            SyncFromModel();
         }
-        else
+        finally
         {
-            var trimmed = line.TrimStart();
-            var lead = line[..(line.Length - trimmed.Length)];
-            if (trimmed.StartsWith('*') || trimmed.StartsWith('='))
-                trimmed = trimmed[1..];
-            var marker = opt.IsSelected ? "*" : "=";
-            return $"{lead}{marker}{trimmed}";
+            _suppressEditRecording = false;
         }
-        return line;
     }
 
-    private static string FormatValuePreviewLine(string line, string newVal)
+    public void SyncFromModel()
     {
-        var eqIdx = line.IndexOf('=');
-        if (eqIdx < 0) return line;
-        var prefix = line[..(eqIdx + 1)];
-        var rest = line[(eqIdx + 1)..];
-        var commentIdx = rest.IndexOf("//", StringComparison.Ordinal);
-        var comment = commentIdx >= 0 ? " " + rest[commentIdx..].TrimStart() : string.Empty;
-        return $"{prefix}{newVal}{comment}";
+        foreach (var opt in Options) opt.SyncFromModel();
+        OnPropertyChanged(nameof(EditableValue));
+        NotifyAllStateChanged();
     }
 
     private void OnOptionSelected(OptionItemViewModel selected)
     {
+        var before = CaptureSnapshot();
         foreach (var opt in Options)
         {
-            if (!ReferenceEquals(opt, selected) && opt.Model.IsSelected)
+            var shouldSelect = ReferenceEquals(opt, selected);
+            if (opt.Model.IsSelected != shouldSelect)
             {
-                opt.Model.IsSelected = false;
+                opt.Model.IsSelected = shouldSelect;
                 opt.SyncFromModel();
             }
         }
-        NotifyStateChanged();
+        var after = CaptureSnapshot();
+        NotifyAllStateChanged();
+        if (!_suppressEditRecording && before != after)
+        {
+            _onEditCommitted(this, before, after, $"Change '{SetupQuestion}'");
+        }
     }
 
     public void Revert()
     {
+        if (!IsModified) return;
+        var before = CaptureSnapshot();
         _model.RevertToOriginal();
-        foreach (var opt in Options) opt.SyncFromModel();
-        OnPropertyChanged(nameof(EditableValue));
-        NotifyStateChanged();
+        var after = CaptureSnapshot();
+        SyncFromModel();
+        if (!_suppressEditRecording && before != after)
+        {
+            _onEditCommitted(this, before, after, $"Revert '{SetupQuestion}'");
+        }
     }
 
     public bool ResetToBiosDefault()
     {
+        var before = CaptureSnapshot();
         if (!_model.TryResetToBiosDefault())
             return false;
-        foreach (var opt in Options) opt.SyncFromModel();
-        OnPropertyChanged(nameof(EditableValue));
-        NotifyStateChanged();
+        var after = CaptureSnapshot();
+        SyncFromModel();
+        if (!_suppressEditRecording && before != after)
+        {
+            _onEditCommitted(this, before, after, $"Reset '{SetupQuestion}' to BIOS Default");
+        }
         return true;
     }
 
@@ -198,19 +232,35 @@ public sealed class QuestionItemViewModel : INotifyPropertyChanged
     {
         if (string.IsNullOrWhiteSpace(query)) return true;
 
-        return SetupQuestion.Contains(query, StringComparison.OrdinalIgnoreCase)
-            || Token.Contains(query, StringComparison.OrdinalIgnoreCase)
-            || Offset.Contains(query, StringComparison.OrdinalIgnoreCase)
-            || HelpString.Contains(query, StringComparison.OrdinalIgnoreCase)
-            || Options.Any(o => o.DisplayText.Contains(query, StringComparison.OrdinalIgnoreCase));
+        var terms = query.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        foreach (var term in terms)
+        {
+            var matched = SetupQuestion.Contains(term, StringComparison.OrdinalIgnoreCase)
+                || Token.Contains(term, StringComparison.OrdinalIgnoreCase)
+                || Offset.Contains(term, StringComparison.OrdinalIgnoreCase)
+                || HelpString.Contains(term, StringComparison.OrdinalIgnoreCase)
+                || CurrentDisplayValue.Contains(term, StringComparison.OrdinalIgnoreCase)
+                || BiosDefault.Contains(term, StringComparison.OrdinalIgnoreCase)
+                || (HasMapString && MapString.Contains(term, StringComparison.OrdinalIgnoreCase))
+                || Options.Any(o => o.DisplayText.Contains(term, StringComparison.OrdinalIgnoreCase));
+
+            if (!matched) return false;
+        }
+
+        return true;
     }
 
-    private void NotifyStateChanged()
+    private void NotifyAllStateChanged()
     {
         OnPropertyChanged(nameof(IsModified));
+        OnPropertyChanged(nameof(IsDifferentFromBiosDefault));
+        OnPropertyChanged(nameof(CanResetToBiosDefault));
         OnPropertyChanged(nameof(CurrentDisplayValue));
         OnPropertyChanged(nameof(RawPreview));
-        _onChanged();
+        OnPropertyChanged(nameof(ValueSummaryText));
+        OnPropertyChanged(nameof(ValueWarningText));
+        OnPropertyChanged(nameof(HasValueSummary));
+        OnPropertyChanged(nameof(HasValueWarning));
     }
 
     public event PropertyChangedEventHandler? PropertyChanged;

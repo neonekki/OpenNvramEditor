@@ -1,5 +1,4 @@
 using System.IO;
-using System.Text;
 using System.Text.RegularExpressions;
 
 namespace NvramEditor.Core;
@@ -24,33 +23,77 @@ public static partial class ScewinWriter
             if (!q.IsModified)
                 continue;
 
-            if (q.Kind == NvramQuestionKind.Options)
-            {
-                foreach (var opt in q.Options)
-                {
-                    if (opt.LineIndex < 0 || opt.LineIndex >= lines.Length)
-                        continue;
-
-                    lines[opt.LineIndex] = UpdateOptionLine(lines[opt.LineIndex], opt);
-                }
-            }
-            else if (q.Kind == NvramQuestionKind.NumericOrValue && q.ValueLineIndex is int valIdx)
-            {
-                if (valIdx >= 0 && valIdx < lines.Length)
-                {
-                    lines[valIdx] = UpdateValueLine(lines[valIdx], q.CurrentValue);
-                }
-            }
+            ApplyQuestionToLines(q, lines);
         }
 
         var joined = string.Join(doc.LineEnding, lines);
         return doc.HasTrailingNewline ? joined + doc.LineEnding : joined;
     }
 
+    public static string FormatQuestionPreview(NvramDocument doc, NvramQuestion q)
+    {
+        var start = Math.Max(0, q.StartLineIndex);
+        var end = Math.Min(doc.RawLines.Count - 1, q.EndLineIndex);
+        if (end < start)
+            return string.Empty;
+
+        var slice = new string[end - start + 1];
+        for (var i = start; i <= end; i++)
+        {
+            slice[i - start] = doc.RawLines[i];
+        }
+
+        if (q.IsModified)
+        {
+            if (q.Kind == NvramQuestionKind.Options)
+            {
+                foreach (var opt in q.Options)
+                {
+                    var localIdx = opt.LineIndex - start;
+                    if (localIdx >= 0 && localIdx < slice.Length)
+                    {
+                        slice[localIdx] = UpdateOptionLine(slice[localIdx], opt);
+                    }
+                }
+            }
+            else if (q.Kind == NvramQuestionKind.NumericOrValue && q.ValueLineIndex is int valIdx)
+            {
+                var localIdx = valIdx - start;
+                if (localIdx >= 0 && localIdx < slice.Length)
+                {
+                    slice[localIdx] = UpdateValueLine(slice[localIdx], q.CurrentValue);
+                }
+            }
+        }
+
+        return string.Join(Environment.NewLine, slice);
+    }
+
     public static void SaveFile(NvramDocument doc, string filePath)
     {
         var output = Serialize(doc);
-        File.WriteAllText(filePath, output, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+        File.WriteAllText(filePath, output, doc.FileEncoding);
+    }
+
+    private static void ApplyQuestionToLines(NvramQuestion q, string[] lines)
+    {
+        if (q.Kind == NvramQuestionKind.Options)
+        {
+            foreach (var opt in q.Options)
+            {
+                if (opt.LineIndex < 0 || opt.LineIndex >= lines.Length)
+                    continue;
+
+                lines[opt.LineIndex] = UpdateOptionLine(lines[opt.LineIndex], opt);
+            }
+        }
+        else if (q.Kind == NvramQuestionKind.NumericOrValue && q.ValueLineIndex is int valIdx)
+        {
+            if (valIdx >= 0 && valIdx < lines.Length)
+            {
+                lines[valIdx] = UpdateValueLine(lines[valIdx], q.CurrentValue);
+            }
+        }
     }
 
     private static string UpdateOptionLine(string line, NvramOption opt)

@@ -10,10 +10,17 @@ public sealed record ScewinRunResult(bool Success, int ExitCode, string OutputLo
 public sealed class AppSettings
 {
     public string? ScewinPath { get; set; }
+    public List<string> RecentFiles { get; set; } = [];
+    public List<string> PinnedKeys { get; set; } = [];
 }
 
 public static class ScewinRunner
 {
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        WriteIndented = true
+    };
+
     private static string AppDataDir =>
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "OpenNvramEditor");
 
@@ -42,12 +49,56 @@ public static class ScewinRunner
         return candidates.FirstOrDefault(File.Exists);
     }
 
+    public static bool HasAmiDriver(string? scewinExePath)
+    {
+        if (string.IsNullOrWhiteSpace(scewinExePath) || !File.Exists(scewinExePath))
+            return false;
+
+        var dir = Path.GetDirectoryName(scewinExePath);
+        if (string.IsNullOrWhiteSpace(dir))
+            return false;
+
+        return File.Exists(Path.Combine(dir, "amifldrv64.sys"))
+            || File.Exists(Path.Combine(dir, "amifldrv32.sys"));
+    }
+
     public static void SaveScewinPath(string path)
     {
-        Directory.CreateDirectory(AppDataDir);
-        var settings = new AppSettings { ScewinPath = path };
-        var json = JsonSerializer.Serialize(settings);
-        File.WriteAllText(SettingsPath, json, Encoding.UTF8);
+        var settings = LoadSettings();
+        settings.ScewinPath = path;
+        SaveSettings(settings);
+    }
+
+    public static void AddRecentFile(string filePath)
+    {
+        if (string.IsNullOrWhiteSpace(filePath)) return;
+        var settings = LoadSettings();
+        settings.RecentFiles.RemoveAll(f => string.Equals(f, filePath, StringComparison.OrdinalIgnoreCase));
+        settings.RecentFiles.Insert(0, filePath);
+        if (settings.RecentFiles.Count > 10)
+            settings.RecentFiles.RemoveRange(10, settings.RecentFiles.Count - 10);
+        SaveSettings(settings);
+    }
+
+    public static void SavePinnedKeys(IEnumerable<string> pinnedKeys)
+    {
+        var settings = LoadSettings();
+        settings.PinnedKeys = pinnedKeys.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        SaveSettings(settings);
+    }
+
+    public static void SaveSettings(AppSettings settings)
+    {
+        try
+        {
+            Directory.CreateDirectory(AppDataDir);
+            var json = JsonSerializer.Serialize(settings, JsonOptions);
+            File.WriteAllText(SettingsPath, json, Encoding.UTF8);
+        }
+        catch
+        {
+            // Ignore settings write errors so editor operations aren't blocked
+        }
     }
 
     public static AppSettings LoadSettings()
@@ -57,7 +108,13 @@ public static class ScewinRunner
             if (File.Exists(SettingsPath))
             {
                 var json = File.ReadAllText(SettingsPath, Encoding.UTF8);
-                return JsonSerializer.Deserialize<AppSettings>(json) ?? new AppSettings();
+                var loaded = JsonSerializer.Deserialize<AppSettings>(json);
+                if (loaded is not null)
+                {
+                    loaded.RecentFiles ??= [];
+                    loaded.PinnedKeys ??= [];
+                    return loaded;
+                }
             }
         }
         catch
@@ -72,8 +129,23 @@ public static class ScewinRunner
         Directory.CreateDirectory(BackupsDir);
         var stamp = DateTime.Now.ToString("yyyyMMdd_HHmmss");
         var backupPath = Path.Combine(BackupsDir, $"nvram_backup_{stamp}.txt");
-        File.Copy(sourceNvramPath, backupPath, overwrite: true);
+        var suffix = 1;
+        while (File.Exists(backupPath))
+        {
+            backupPath = Path.Combine(BackupsDir, $"nvram_backup_{stamp}_{suffix++}.txt");
+        }
+        File.Copy(sourceNvramPath, backupPath, overwrite: false);
         return backupPath;
+    }
+
+    public static IReadOnlyList<string> ListBackups()
+    {
+        if (!Directory.Exists(BackupsDir))
+            return [];
+
+        return Directory.EnumerateFiles(BackupsDir, "*.txt")
+            .OrderByDescending(File.GetLastWriteTimeUtc)
+            .ToList();
     }
 
     public static Task<ScewinRunResult> ExportFromBiosAsync(string scewinExePath, string targetNvramPath)
@@ -94,6 +166,7 @@ public static class ScewinRunner
         var scewinDir = Path.GetDirectoryName(scewinExePath) ?? Environment.CurrentDirectory;
         var sb = new StringBuilder();
         sb.AppendLine("@echo off");
+        sb.AppendLine("chcp 65001 >nul");
         sb.AppendLine($"cd /d \"{scewinDir}\"");
         sb.AppendLine($"\"{scewinExePath}\" {scewinArgs} > \"{logPath}\" 2>&1");
         sb.AppendLine("exit /b %errorlevel%");
@@ -115,7 +188,7 @@ public static class ScewinRunner
         try
         {
             var script = BuildWrapperScript(scewinExePath, scewinArgs, logPath);
-            await File.WriteAllTextAsync(scriptPath, script, Encoding.ASCII);
+            await File.WriteAllTextAsync(scriptPath, script, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
 
             var psi = new ProcessStartInfo
             {
@@ -140,6 +213,11 @@ public static class ScewinRunner
                 : string.Empty;
 
             var ok = proc.ExitCode == 0;
+            if (!ok && !HasAmiDriver(scewinExePath))
+            {
+                logText = $"{logText.Trim()}\n\nHint: amifldrv64.sys was not found next to {Path.GetFileName(scewinExePath)}. Make sure the AMI driver file is in the same folder.".Trim();
+            }
+
             return new ScewinRunResult(ok, proc.ExitCode, logText.Trim(), targetFile);
         }
         catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode == 1223)

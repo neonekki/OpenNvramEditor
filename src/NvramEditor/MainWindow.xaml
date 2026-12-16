@@ -3,15 +3,17 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:shell="clr-namespace:System.Windows.Shell;assembly=PresentationFramework"
         Title="OpenNVRAM Editor"
-        Width="1300" Height="800"
+        Width="1320" Height="820"
         MinWidth="980" MinHeight="620"
         Background="Transparent"
         Foreground="{StaticResource TextPrimary}"
         AllowDrop="True"
         Drop="Window_Drop"
         DragOver="Window_DragOver"
+        DragLeave="Window_DragLeave"
         PreviewKeyDown="Window_PreviewKeyDown"
         StateChanged="Window_StateChanged"
+        Closing="Window_Closing"
         WindowStartupLocation="CenterScreen"
         Opacity="0">
 
@@ -147,154 +149,205 @@
                                VerticalAlignment="Center"/>
 
                     <!-- Active File Pill -->
-                    <Border Background="#CC0F0F13" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1" CornerRadius="10" Padding="8,2" Margin="10,0,0,0" VerticalAlignment="Center">
+                    <Border Background="#CC0F0F13" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1" CornerRadius="10" Padding="8,2" Margin="10,0,0,0" VerticalAlignment="Center"
+                            ToolTip="{Binding FilePathDisplay}">
                         <StackPanel Orientation="Horizontal">
                             <TextBlock Text="&#xE8A5;" FontFamily="Segoe MDL2 Assets" FontSize="10.5" Foreground="{StaticResource TextMuted}" VerticalAlignment="Center" Margin="0,0,5,0"/>
                             <TextBlock Text="{Binding FileNameDisplay}" Foreground="{StaticResource TextSecondary}" FontSize="11.5" VerticalAlignment="Center"/>
                         </StackPanel>
                     </Border>
 
-                    <!-- Unsaved Changes Pill -->
-                    <Border Background="#2A1A04" BorderBrush="#78350F" BorderThickness="1" CornerRadius="10" Padding="8,2" Margin="6,0,0,0" VerticalAlignment="Center"
+                    <!-- Clickable Unsaved Changes Pill -->
+                    <Button Click="ReviewChanges_Click"
+                            shell:WindowChrome.IsHitTestVisibleInChrome="True"
+                            Cursor="Hand"
+                            Background="Transparent"
+                            BorderThickness="0"
+                            Margin="6,0,0,0"
+                            ToolTip="Click to review unsaved changes (Ctrl+D)"
                             Visibility="{Binding HasModified, Converter={StaticResource BoolToVis}}">
-                        <StackPanel Orientation="Horizontal">
-                            <Ellipse Width="6" Height="6" Fill="{StaticResource AccentAmber}" VerticalAlignment="Center" Margin="0,0,5,0"/>
-                            <TextBlock Text="{Binding ModifiedCount, StringFormat='{}{0} unsaved'}" Foreground="#FCD34D" FontSize="11" FontWeight="SemiBold" VerticalAlignment="Center"/>
-                        </StackPanel>
-                    </Border>
+                        <Button.Template>
+                            <ControlTemplate TargetType="Button">
+                                <Border Background="#2A1A04" BorderBrush="#78350F" BorderThickness="1" CornerRadius="10" Padding="8,2">
+                                    <StackPanel Orientation="Horizontal">
+                                        <Ellipse Width="6" Height="6" Fill="{StaticResource AccentAmber}" VerticalAlignment="Center" Margin="0,0,5,0"/>
+                                        <TextBlock Text="{Binding ModifiedCount, StringFormat='{}{0} unsaved'}" Foreground="#FCD34D" FontSize="11" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                                    </StackPanel>
+                                </Border>
+                            </ControlTemplate>
+                        </Button.Template>
+                    </Button>
                 </StackPanel>
             </DockPanel>
         </Border>
 
         <!-- Top Toolbar (flush below titlebar) -->
-        <Border Grid.Row="1" Background="{StaticResource BgSecondary}" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="0,0,0,1" Padding="14,6,14,10">
-            <DockPanel LastChildFill="True">
-                <StackPanel DockPanel.Dock="Left" Orientation="Horizontal">
-                    <Button Style="{StaticResource PrimaryButton}" Click="ReadFromBios_Click" IsEnabled="{Binding CanInteract}" Margin="0,0,6,0" ToolTip="Pull your current BIOS settings into the editor">
-                        <StackPanel Orientation="Horizontal">
-                            <TextBlock Text="&#xE896;" FontFamily="Segoe MDL2 Assets" FontSize="12" VerticalAlignment="Center" Margin="0,0,6,0"/>
-                            <TextBlock Text="Read from BIOS" VerticalAlignment="Center"/>
-                        </StackPanel>
-                    </Button>
-                    <Button Style="{StaticResource SuccessButton}" Click="ApplyToBios_Click" IsEnabled="{Binding CanEditDocument}" Margin="0,0,12,0" ToolTip="Write your edited settings to your BIOS">
-                        <StackPanel Orientation="Horizontal">
-                            <TextBlock Text="&#xE898;" FontFamily="Segoe MDL2 Assets" FontSize="12" VerticalAlignment="Center" Margin="0,0,6,0"/>
-                            <TextBlock Text="Apply to BIOS" VerticalAlignment="Center"/>
-                        </StackPanel>
-                    </Button>
-
-                    <Border Width="1" Background="{StaticResource BorderSubtle}" Margin="0,4,12,4"/>
-
-                    <Button Style="{StaticResource ModernButton}" Click="Open_Click" IsEnabled="{Binding CanInteract}" Margin="0,0,6,0" ToolTip="Open nvram.txt (Ctrl+O)">
-                        <StackPanel Orientation="Horizontal">
-                            <TextBlock Text="&#xE8E5;" FontFamily="Segoe MDL2 Assets" FontSize="12" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center" Margin="0,0,6,0"/>
-                            <TextBlock Text="Open File" VerticalAlignment="Center"/>
-                        </StackPanel>
-                    </Button>
-                    <Button Style="{StaticResource ModernButton}" Click="Save_Click" IsEnabled="{Binding CanEditDocument}" Margin="0,0,6,0" ToolTip="Save file (Ctrl+S)">
-                        <StackPanel Orientation="Horizontal">
-                            <TextBlock Text="&#xE74E;" FontFamily="Segoe MDL2 Assets" FontSize="12" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center" Margin="0,0,6,0"/>
-                            <TextBlock Text="Save File" VerticalAlignment="Center"/>
-                        </StackPanel>
-                    </Button>
-                    <Button Style="{StaticResource ModernButton}" Click="SaveAs_Click" IsEnabled="{Binding CanEditDocument}" Margin="0,0,12,0" ToolTip="Save As... (Ctrl+Shift+S)">
-                        <StackPanel Orientation="Horizontal">
-                            <TextBlock Text="&#xE792;" FontFamily="Segoe MDL2 Assets" FontSize="12" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center" Margin="0,0,6,0"/>
-                            <TextBlock Text="Save As..." VerticalAlignment="Center"/>
-                        </StackPanel>
-                    </Button>
-                    <Button Style="{StaticResource ModernButton}" Click="RevertAll_Click" IsEnabled="{Binding CanEditDocument}" Margin="0,0,6,0" ToolTip="Revert all unsaved edits">
-                        <StackPanel Orientation="Horizontal">
-                            <TextBlock Text="&#xE7A7;" FontFamily="Segoe MDL2 Assets" FontSize="12" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center" Margin="0,0,6,0"/>
-                            <TextBlock Text="Revert All" VerticalAlignment="Center"/>
-                        </StackPanel>
-                    </Button>
-                    <Button Style="{StaticResource ModernButton}" Click="CopyDiff_Click" IsEnabled="{Binding CanEditDocument}" ToolTip="Copy summary of modified settings">
-                        <StackPanel Orientation="Horizontal">
-                            <TextBlock Text="&#xE8C8;" FontFamily="Segoe MDL2 Assets" FontSize="12" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center" Margin="0,0,6,0"/>
-                            <TextBlock Text="Copy Changes" VerticalAlignment="Center"/>
-                        </StackPanel>
-                    </Button>
-                </StackPanel>
-
-                <!-- Search Box with Icon & Clear Button -->
-                <Border DockPanel.Dock="Right" Background="{StaticResource BgCard}" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1" CornerRadius="6" Padding="9,4" Width="280">
-                    <Grid>
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="Auto"/>
-                            <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="Auto"/>
-                        </Grid.ColumnDefinitions>
-                        <TextBlock Grid.Column="0" Text="&#xE721;" FontFamily="Segoe MDL2 Assets" FontSize="12" Foreground="{StaticResource TextMuted}" VerticalAlignment="Center" Margin="0,0,7,0"/>
-                        <TextBox Grid.Column="1" x:Name="SearchBox"
-                                 Text="{Binding SearchText, UpdateSourceTrigger=PropertyChanged}"
-                                 Background="Transparent"
-                                 Foreground="{StaticResource TextPrimary}"
-                                 CaretBrush="{StaticResource TextPrimary}"
-                                 BorderThickness="0"
-                                 VerticalContentAlignment="Center"
-                                 FontSize="12.5"/>
-                        <TextBlock Grid.Column="1" Text="Search name, token, offset... (Ctrl+F)"
-                                   Foreground="{StaticResource TextMuted}"
-                                   VerticalAlignment="Center"
-                                   IsHitTestVisible="False"
-                                   FontSize="12">
-                            <TextBlock.Style>
-                                <Style TargetType="TextBlock">
-                                    <Setter Property="Visibility" Value="Collapsed"/>
-                                    <Style.Triggers>
-                                        <DataTrigger Binding="{Binding Text.Length, ElementName=SearchBox}" Value="0">
-                                            <Setter Property="Visibility" Value="Visible"/>
-                                        </DataTrigger>
-                                    </Style.Triggers>
-                                </Style>
-                            </TextBlock.Style>
-                        </TextBlock>
-                        <Button Grid.Column="2" Style="{StaticResource IconButton}" Click="ClearSearch_Click"
-                                Visibility="{Binding HasSearchText, Converter={StaticResource BoolToVis}}"
-                                ToolTip="Clear search">
-                            <TextBlock Text="&#xE8BB;" FontFamily="Segoe MDL2 Assets" FontSize="9.5"/>
+        <StackPanel Grid.Row="1">
+            <Border Background="{StaticResource BgSecondary}" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="0,0,0,1" Padding="14,6,14,10">
+                <DockPanel LastChildFill="True">
+                    <StackPanel DockPanel.Dock="Left" Orientation="Horizontal">
+                        <Button Style="{StaticResource PrimaryButton}" Click="ReadFromBios_Click" IsEnabled="{Binding CanInteract}" Margin="0,0,6,0" ToolTip="Pull your current BIOS settings into the editor">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock Text="&#xE896;" FontFamily="Segoe MDL2 Assets" FontSize="12" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                <TextBlock Text="Read from BIOS" VerticalAlignment="Center"/>
+                            </StackPanel>
                         </Button>
-                    </Grid>
-                </Border>
-                <Border/>
-            </DockPanel>
-        </Border>
+                        <Button Style="{StaticResource SuccessButton}" Click="ApplyToBios_Click" IsEnabled="{Binding CanEditDocument}" Margin="0,0,10,0" ToolTip="Write your edited settings to your BIOS">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock Text="&#xE898;" FontFamily="Segoe MDL2 Assets" FontSize="12" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                <TextBlock Text="Apply to BIOS" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </Button>
+
+                        <Border Width="1" Background="{StaticResource BorderSubtle}" Margin="0,4,10,4"/>
+
+                        <Button Style="{StaticResource ModernButton}" Click="Open_Click" IsEnabled="{Binding CanInteract}" Margin="0,0,6,0" ToolTip="Open nvram.txt (Ctrl+O)">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock Text="&#xE8E5;" FontFamily="Segoe MDL2 Assets" FontSize="12" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                <TextBlock Text="Open" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </Button>
+                        <Button Style="{StaticResource ModernButton}" Click="Save_Click" IsEnabled="{Binding CanEditDocument}" Margin="0,0,6,0" ToolTip="Save file (Ctrl+S)">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock Text="&#xE74E;" FontFamily="Segoe MDL2 Assets" FontSize="12" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                <TextBlock Text="Save" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </Button>
+
+                        <!-- Tools / More Dropdown Button -->
+                        <Button x:Name="ToolsBtn" Style="{StaticResource ModernButton}" Click="ToolsMenu_Click" IsEnabled="{Binding CanInteract}" Margin="0,0,10,0" ToolTip="Save As, Compare, Tweak Profiles, Recent Files, Backups">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock Text="&#xE712;" FontFamily="Segoe MDL2 Assets" FontSize="12" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                <TextBlock Text="Tools" VerticalAlignment="Center" Margin="0,0,5,0"/>
+                                <TextBlock Text="&#xE70D;" FontFamily="Segoe MDL2 Assets" FontSize="8.5" Foreground="{StaticResource TextMuted}" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </Button>
+
+                        <Border Width="1" Background="{StaticResource BorderSubtle}" Margin="0,4,8,4"/>
+
+                        <Button Style="{StaticResource IconButton}" Click="Undo_Click" IsEnabled="{Binding CanUndo}" Margin="0,0,2,0" ToolTip="Undo (Ctrl+Z)" Padding="8,6">
+                            <TextBlock Text="&#xE7A7;" FontFamily="Segoe MDL2 Assets" FontSize="12.5"/>
+                        </Button>
+                        <Button Style="{StaticResource IconButton}" Click="Redo_Click" IsEnabled="{Binding CanRedo}" Margin="0,0,8,0" ToolTip="Redo (Ctrl+Y)" Padding="8,6">
+                            <TextBlock Text="&#xE7A6;" FontFamily="Segoe MDL2 Assets" FontSize="12.5"/>
+                        </Button>
+
+                        <Button Style="{StaticResource ModernButton}" Click="ReviewChanges_Click" IsEnabled="{Binding CanEditDocument}" ToolTip="Review all modified settings (Ctrl+D)">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock Text="&#xE9D9;" FontFamily="Segoe MDL2 Assets" FontSize="12" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                <TextBlock Text="Review" VerticalAlignment="Center"/>
+                                <Border Background="#2A1A04" BorderBrush="#78350F" BorderThickness="1" CornerRadius="8" Padding="5,0" Margin="6,0,0,0"
+                                        Visibility="{Binding HasModified, Converter={StaticResource BoolToVis}}">
+                                    <TextBlock Text="{Binding ModifiedCount}" Foreground="#FCD34D" FontSize="10.5" FontWeight="Bold"/>
+                                </Border>
+                            </StackPanel>
+                        </Button>
+                    </StackPanel>
+
+                    <!-- Search Box with Icon & Clear Button -->
+                    <Border DockPanel.Dock="Right" Background="{StaticResource BgCard}" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1" CornerRadius="6" Padding="9,4" Width="260">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0" Text="&#xE721;" FontFamily="Segoe MDL2 Assets" FontSize="12" Foreground="{StaticResource TextMuted}" VerticalAlignment="Center" Margin="0,0,7,0"/>
+                            <TextBox Grid.Column="1" x:Name="SearchBox"
+                                     Text="{Binding SearchText, UpdateSourceTrigger=PropertyChanged}"
+                                     KeyDown="SearchBox_KeyDown"
+                                     Background="Transparent"
+                                     Foreground="{StaticResource TextPrimary}"
+                                     CaretBrush="{StaticResource TextPrimary}"
+                                     BorderThickness="0"
+                                     VerticalContentAlignment="Center"
+                                     FontSize="12.5"/>
+                            <TextBlock Grid.Column="1" Text="Search terms, token, offset... (Ctrl+F)"
+                                       Foreground="{StaticResource TextMuted}"
+                                       VerticalAlignment="Center"
+                                       IsHitTestVisible="False"
+                                       FontSize="11.5">
+                                <TextBlock.Style>
+                                    <Style TargetType="TextBlock">
+                                        <Setter Property="Visibility" Value="Collapsed"/>
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding Text.Length, ElementName=SearchBox}" Value="0">
+                                                <Setter Property="Visibility" Value="Visible"/>
+                                            </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </TextBlock.Style>
+                            </TextBlock>
+                            <Button Grid.Column="2" Style="{StaticResource IconButton}" Click="ClearSearch_Click"
+                                    Visibility="{Binding HasSearchText, Converter={StaticResource BoolToVis}}"
+                                    ToolTip="Clear search (Esc)">
+                                <TextBlock Text="&#xE8BB;" FontFamily="Segoe MDL2 Assets" FontSize="9.5"/>
+                            </Button>
+                        </Grid>
+                    </Border>
+                    <Border/>
+                </DockPanel>
+            </Border>
+
+            <!-- Subtle Busy Progress Bar -->
+            <ProgressBar Height="2"
+                         IsIndeterminate="True"
+                         Background="#111116"
+                         Foreground="{StaticResource AccentBlue}"
+                         BorderThickness="0"
+                         Visibility="{Binding IsBusy, Converter={StaticResource BoolToVis}}"/>
+        </StackPanel>
 
         <!-- Filter Bar -->
         <Border Grid.Row="2" Background="{StaticResource BgSecondary}" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="0,0,0,1" Padding="14,7">
-            <StackPanel Orientation="Horizontal">
-                <RadioButton Style="{StaticResource FilterChip}" IsChecked="True" Tag="All" Checked="FilterChip_Checked" Margin="0,0,6,0">
-                    <StackPanel Orientation="Horizontal">
-                        <TextBlock Text="&#xE8FD;" FontFamily="Segoe MDL2 Assets" FontSize="11" VerticalAlignment="Center" Margin="0,0,6,0"/>
-                        <TextBlock Text="{Binding TotalCount, StringFormat='All ({0})'}"/>
-                    </StackPanel>
-                </RadioButton>
-                <RadioButton Style="{StaticResource FilterChip}" Tag="Modified" Checked="FilterChip_Checked" Margin="0,0,6,0">
-                    <StackPanel Orientation="Horizontal">
-                        <Ellipse Width="7" Height="7" Fill="{StaticResource AccentAmber}" Margin="0,0,6,0" VerticalAlignment="Center"/>
-                        <TextBlock Text="{Binding ModifiedCount, StringFormat='Modified ({0})'}"/>
-                    </StackPanel>
-                </RadioButton>
-                <RadioButton Style="{StaticResource FilterChip}" Tag="OptionsOnly" Checked="FilterChip_Checked" Margin="0,0,6,0">
-                    <StackPanel Orientation="Horizontal">
-                        <TextBlock Text="&#xE762;" FontFamily="Segoe MDL2 Assets" FontSize="11" VerticalAlignment="Center" Margin="0,0,6,0"/>
-                        <TextBlock Text="Options"/>
-                    </StackPanel>
-                </RadioButton>
-                <RadioButton Style="{StaticResource FilterChip}" Tag="ValuesOnly" Checked="FilterChip_Checked" Margin="0,0,6,0">
-                    <StackPanel Orientation="Horizontal">
-                        <TextBlock Text="&#xE943;" FontFamily="Segoe MDL2 Assets" FontSize="11" VerticalAlignment="Center" Margin="0,0,6,0"/>
-                        <TextBlock Text="Values"/>
-                    </StackPanel>
-                </RadioButton>
-                <RadioButton Style="{StaticResource FilterChip}" Tag="Duplicates" Checked="FilterChip_Checked">
-                    <StackPanel Orientation="Horizontal">
-                        <TextBlock Text="&#xE8C8;" FontFamily="Segoe MDL2 Assets" FontSize="11" VerticalAlignment="Center" Margin="0,0,6,0"/>
-                        <TextBlock Text="{Binding DuplicateCount, StringFormat='Duplicate Names ({0})'}"/>
-                    </StackPanel>
-                </RadioButton>
-            </StackPanel>
+            <ScrollViewer HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled">
+                <StackPanel Orientation="Horizontal">
+                    <RadioButton Style="{StaticResource FilterChip}" IsChecked="True" Tag="All" Checked="FilterChip_Checked" Margin="0,0,6,0">
+                        <StackPanel Orientation="Horizontal">
+                            <TextBlock Text="&#xE8FD;" FontFamily="Segoe MDL2 Assets" FontSize="11" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                            <TextBlock Text="{Binding TotalCount, StringFormat='All ({0})'}"/>
+                        </StackPanel>
+                    </RadioButton>
+                    <RadioButton Style="{StaticResource FilterChip}" Tag="Modified" Checked="FilterChip_Checked" Margin="0,0,6,0">
+                        <StackPanel Orientation="Horizontal">
+                            <Ellipse Width="7" Height="7" Fill="{StaticResource AccentAmber}" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                            <TextBlock Text="{Binding ModifiedCount, StringFormat='Modified ({0})'}"/>
+                        </StackPanel>
+                    </RadioButton>
+                    <RadioButton Style="{StaticResource FilterChip}" Tag="NonDefault" Checked="FilterChip_Checked" Margin="0,0,6,0"
+                                 ToolTip="Settings whose current value differs from BIOS Default">
+                        <StackPanel Orientation="Horizontal">
+                            <Ellipse Width="7" Height="7" Fill="{StaticResource AccentPurple}" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                            <TextBlock Text="{Binding NonDefaultCount, StringFormat='Non-Default ({0})'}"/>
+                        </StackPanel>
+                    </RadioButton>
+                    <RadioButton Style="{StaticResource FilterChip}" Tag="Pinned" Checked="FilterChip_Checked" Margin="0,0,6,0"
+                                 ToolTip="Settings you have pinned/bookmarked">
+                        <StackPanel Orientation="Horizontal">
+                            <TextBlock Text="&#xE735;" FontFamily="Segoe MDL2 Assets" FontSize="11" Foreground="#FBBF24" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                            <TextBlock Text="{Binding PinnedCount, StringFormat='Pinned ({0})'}"/>
+                        </StackPanel>
+                    </RadioButton>
+                    <RadioButton Style="{StaticResource FilterChip}" Tag="OptionsOnly" Checked="FilterChip_Checked" Margin="0,0,6,0">
+                        <StackPanel Orientation="Horizontal">
+                            <TextBlock Text="&#xE762;" FontFamily="Segoe MDL2 Assets" FontSize="11" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                            <TextBlock Text="Options"/>
+                        </StackPanel>
+                    </RadioButton>
+                    <RadioButton Style="{StaticResource FilterChip}" Tag="ValuesOnly" Checked="FilterChip_Checked" Margin="0,0,6,0">
+                        <StackPanel Orientation="Horizontal">
+                            <TextBlock Text="&#xE943;" FontFamily="Segoe MDL2 Assets" FontSize="11" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                            <TextBlock Text="Values"/>
+                        </StackPanel>
+                    </RadioButton>
+                    <RadioButton Style="{StaticResource FilterChip}" Tag="Duplicates" Checked="FilterChip_Checked">
+                        <StackPanel Orientation="Horizontal">
+                            <TextBlock Text="&#xE8C8;" FontFamily="Segoe MDL2 Assets" FontSize="11" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                            <TextBlock Text="{Binding DuplicateCount, StringFormat='Duplicate Names ({0})'}"/>
+                        </StackPanel>
+                    </RadioButton>
+                </StackPanel>
+            </ScrollViewer>
         </Border>
 
         <!-- Main Split Workspace -->
@@ -302,7 +355,7 @@
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="*" MinWidth="480"/>
                 <ColumnDefinition Width="1"/>
-                <ColumnDefinition Width="430" MinWidth="340"/>
+                <ColumnDefinition Width="440" MinWidth="350"/>
             </Grid.ColumnDefinitions>
 
             <!-- Left: Virtualized Settings DataGrid -->
@@ -327,6 +380,18 @@
                           VirtualizingPanel.VirtualizationMode="Recycling"
                           RowHeight="34"
                           FontSize="12.5">
+                    <DataGrid.ContextMenu>
+                        <ContextMenu>
+                            <MenuItem Header="Toggle Pin / Bookmark" Click="ContextPin_Click"/>
+                            <Separator/>
+                            <MenuItem Header="Revert Setting" Click="RevertSelected_Click"/>
+                            <MenuItem Header="Reset to BIOS Default" Click="ResetSelectedToDefault_Click"/>
+                            <Separator/>
+                            <MenuItem Header="Copy Setting Name" Click="ContextCopyName_Click"/>
+                            <MenuItem Header="Copy Token &amp; Offset" Click="ContextCopyTokenOffset_Click"/>
+                            <MenuItem Header="Copy Raw NVRAM Block" Click="CopyRawBlock_Click"/>
+                        </ContextMenu>
+                    </DataGrid.ContextMenu>
                     <DataGrid.ColumnHeaderStyle>
                         <Style TargetType="DataGridColumnHeader">
                             <Setter Property="Background" Value="#CC050507"/>
@@ -373,17 +438,22 @@
                         </Style>
                     </DataGrid.CellStyle>
                     <DataGrid.Columns>
-                        <DataGridTemplateColumn Header="" Width="28">
+                        <DataGridTemplateColumn Header="" Width="40">
                             <DataGridTemplateColumn.CellTemplate>
                                 <DataTemplate>
-                                    <Ellipse Width="7" Height="7" ToolTip="Modified"
-                                             Fill="{StaticResource AccentAmber}"
-                                             Visibility="{Binding IsModified, Converter={StaticResource BoolToVis}}"/>
+                                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center">
+                                        <Ellipse Width="7" Height="7" ToolTip="Modified" Margin="0,0,3,0"
+                                                 Fill="{StaticResource AccentAmber}"
+                                                 Visibility="{Binding IsModified, Converter={StaticResource BoolToVis}}"/>
+                                        <TextBlock Text="&#xE735;" FontFamily="Segoe MDL2 Assets" FontSize="10"
+                                                   Foreground="#FBBF24" ToolTip="Pinned"
+                                                   Visibility="{Binding IsPinned, Converter={StaticResource BoolToVis}}"/>
+                                    </StackPanel>
                                 </DataTemplate>
                             </DataGridTemplateColumn.CellTemplate>
                         </DataGridTemplateColumn>
                         <DataGridTextColumn Header="Setup Question" Binding="{Binding SetupQuestion}" Width="2*"/>
-                        <DataGridTextColumn Header="Token" Binding="{Binding Token}" Width="70">
+                        <DataGridTextColumn Header="Token" Binding="{Binding Token}" Width="68">
                             <DataGridTextColumn.ElementStyle>
                                 <Style TargetType="TextBlock">
                                     <Setter Property="FontFamily" Value="Consolas"/>
@@ -391,7 +461,7 @@
                                 </Style>
                             </DataGridTextColumn.ElementStyle>
                         </DataGridTextColumn>
-                        <DataGridTextColumn Header="Offset" Binding="{Binding Offset}" Width="70">
+                        <DataGridTextColumn Header="Offset" Binding="{Binding Offset}" Width="68">
                             <DataGridTextColumn.ElementStyle>
                                 <Style TargetType="TextBlock">
                                     <Setter Property="FontFamily" Value="Consolas"/>
@@ -399,7 +469,22 @@
                                 </Style>
                             </DataGridTextColumn.ElementStyle>
                         </DataGridTextColumn>
-                        <DataGridTextColumn Header="Current Value" Binding="{Binding CurrentDisplayValue}" Width="1.4*"/>
+                        <DataGridTextColumn Header="Current Value" Binding="{Binding CurrentDisplayValue}" Width="1.4*">
+                            <DataGridTextColumn.ElementStyle>
+                                <Style TargetType="TextBlock">
+                                    <Setter Property="Foreground" Value="{StaticResource TextPrimary}"/>
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding IsDifferentFromBiosDefault}" Value="True">
+                                            <Setter Property="Foreground" Value="#C4B5FD"/>
+                                        </DataTrigger>
+                                        <DataTrigger Binding="{Binding IsModified}" Value="True">
+                                            <Setter Property="Foreground" Value="#FCD34D"/>
+                                            <Setter Property="FontWeight" Value="Medium"/>
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </DataGridTextColumn.ElementStyle>
+                        </DataGridTextColumn>
                         <DataGridTextColumn Header="BIOS Default" Binding="{Binding BiosDefault}" Width="1.1*">
                             <DataGridTextColumn.ElementStyle>
                                 <Style TargetType="TextBlock">
@@ -430,7 +515,7 @@
                                FontSize="15"
                                FontWeight="Medium"
                                HorizontalAlignment="Center"/>
-                    <TextBlock Text="Or click 'Open File' / drop an nvram.txt file here"
+                    <TextBlock Text="Or click 'Open' / drop an nvram.txt file here"
                                Foreground="{StaticResource TextMuted}"
                                FontSize="12.5"
                                Margin="0,6,0,0"
@@ -450,9 +535,28 @@
                             <TranslateTransform x:Name="InspectorTranslate" Y="0"/>
                         </StackPanel.RenderTransform>
 
-                        <!-- Title & Badges -->
-                        <TextBlock Text="{Binding SetupQuestion}" FontSize="17" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,0,0,8"/>
+                        <!-- Title & Pin Button -->
+                        <DockPanel Margin="0,0,0,8">
+                            <Button DockPanel.Dock="Right" Style="{StaticResource IconButton}" Click="TogglePinSelected_Click" VerticalAlignment="Top" Margin="8,0,0,0" ToolTip="Pin / Bookmark this setting">
+                                <TextBlock FontFamily="Segoe MDL2 Assets" FontSize="14">
+                                    <TextBlock.Style>
+                                        <Style TargetType="TextBlock">
+                                            <Setter Property="Text" Value="&#xE734;"/>
+                                            <Setter Property="Foreground" Value="{StaticResource TextMuted}"/>
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding IsPinned}" Value="True">
+                                                    <Setter Property="Text" Value="&#xE735;"/>
+                                                    <Setter Property="Foreground" Value="#FBBF24"/>
+                                                </DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </TextBlock.Style>
+                                </TextBlock>
+                            </Button>
+                            <TextBlock Text="{Binding SetupQuestion}" FontSize="17" FontWeight="SemiBold" TextWrapping="Wrap"/>
+                        </DockPanel>
 
+                        <!-- Badges -->
                         <WrapPanel Margin="0,0,0,10">
                             <Border Background="#2A1A04" BorderBrush="#78350F" BorderThickness="1" CornerRadius="4" Padding="7,2" Margin="0,0,6,4"
                                     Visibility="{Binding IsModified, Converter={StaticResource BoolToVis}}">
@@ -461,9 +565,17 @@
                                     <TextBlock Text="MODIFIED" FontSize="10" FontWeight="Bold" Foreground="#FCD34D"/>
                                 </StackPanel>
                             </Border>
+                            <Border Background="#1F1533" BorderBrush="#5B21B6" BorderThickness="1" CornerRadius="4" Padding="7,2" Margin="0,0,6,4"
+                                    Visibility="{Binding IsDifferentFromBiosDefault, Converter={StaticResource BoolToVis}}">
+                                <TextBlock Text="NON-DEFAULT" FontSize="10" FontWeight="Bold" Foreground="#C4B5FD"/>
+                            </Border>
                             <Border Background="#111116" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1" CornerRadius="4" Padding="7,2" Margin="0,0,6,4"
                                     Visibility="{Binding HasDuplicateName, Converter={StaticResource BoolToVis}}">
                                 <TextBlock Text="DUPLICATE NAME" FontSize="10" FontWeight="Bold" Foreground="{StaticResource TextSecondary}"/>
+                            </Border>
+                            <Border Background="#141418" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1" CornerRadius="4" Padding="7,2" Margin="0,0,6,4"
+                                    Visibility="{Binding IsReadOnlyKind, Converter={StaticResource BoolToVis}}">
+                                <TextBlock Text="READ-ONLY" FontSize="10" FontWeight="Bold" Foreground="{StaticResource TextMuted}"/>
                             </Border>
                         </WrapPanel>
 
@@ -475,6 +587,7 @@
                                     <ColumnDefinition Width="*"/>
                                 </Grid.ColumnDefinitions>
                                 <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto"/>
                                     <RowDefinition Height="Auto"/>
                                     <RowDefinition Height="Auto"/>
                                     <RowDefinition Height="Auto"/>
@@ -500,6 +613,11 @@
                                     <TextBlock Text="SOURCE LINES" FontSize="10" Foreground="{StaticResource TextMuted}" FontWeight="SemiBold"/>
                                     <TextBlock Text="{Binding LineRange}" FontFamily="Consolas" FontSize="12" Foreground="{StaticResource TextSecondary}"/>
                                 </StackPanel>
+                                <StackPanel Grid.Row="3" Grid.Column="0" Grid.ColumnSpan="2" Margin="0,8,0,0"
+                                            Visibility="{Binding HasMapString, Converter={StaticResource BoolToVis}}">
+                                    <TextBlock Text="MAP STRING" FontSize="10" Foreground="{StaticResource TextMuted}" FontWeight="SemiBold"/>
+                                    <TextBlock Text="{Binding MapString}" FontFamily="Consolas" FontSize="12" Foreground="{StaticResource TextSecondary}" TextWrapping="Wrap"/>
+                                </StackPanel>
                             </Grid>
                         </Border>
 
@@ -515,43 +633,27 @@
                                      FontSize="12"/>
                         </Border>
 
-                        <!-- Editor: Options List with Active Card Highlight -->
+                        <!-- Editor: Options List (Full-Card Clickable) -->
                         <StackPanel Visibility="{Binding IsOptionsKind, Converter={StaticResource BoolToVis}}" Margin="0,0,0,14">
                             <TextBlock Text="OPTIONS" FontSize="10.5" Foreground="{StaticResource TextMuted}" FontWeight="SemiBold" Margin="0,0,0,6"/>
                             <ItemsControl ItemsSource="{Binding Options}">
                                 <ItemsControl.ItemTemplate>
                                     <DataTemplate>
-                                        <Border CornerRadius="6" Padding="10,7" Margin="0,0,0,5" BorderThickness="1">
-                                            <Border.Style>
-                                                <Style TargetType="Border">
-                                                    <Setter Property="Background" Value="{StaticResource BgCard}"/>
-                                                    <Setter Property="BorderBrush" Value="{StaticResource BorderSubtle}"/>
-                                                    <Style.Triggers>
-                                                        <DataTrigger Binding="{Binding IsSelected}" Value="True">
-                                                            <Setter Property="Background" Value="#E6101E3A"/>
-                                                            <Setter Property="BorderBrush" Value="#FF2D5BB9"/>
-                                                        </DataTrigger>
-                                                    </Style.Triggers>
-                                                </Style>
-                                            </Border.Style>
-                                            <RadioButton GroupName="OptionGroup"
-                                                         IsChecked="{Binding IsSelected, Mode=TwoWay}"
-                                                         Foreground="{StaticResource TextPrimary}"
-                                                         FontSize="12.5"
-                                                         Cursor="Hand">
-                                                <StackPanel Orientation="Horizontal">
-                                                    <TextBlock Text="{Binding DisplayText}" TextWrapping="Wrap"/>
-                                                    <TextBlock Text=" (original)" Foreground="{StaticResource TextMuted}" FontSize="11"
-                                                               Visibility="{Binding IsOriginal, Converter={StaticResource BoolToVis}}"/>
-                                                </StackPanel>
-                                            </RadioButton>
-                                        </Border>
+                                        <RadioButton Style="{StaticResource OptionCardRadio}"
+                                                     GroupName="{Binding GroupName}"
+                                                     IsChecked="{Binding IsSelected, Mode=TwoWay}">
+                                            <StackPanel Orientation="Horizontal">
+                                                <TextBlock Text="{Binding DisplayText}" TextWrapping="Wrap"/>
+                                                <TextBlock Text=" (original)" Foreground="{StaticResource TextMuted}" FontSize="11" VerticalAlignment="Center"
+                                                           Visibility="{Binding IsOriginal, Converter={StaticResource BoolToVis}}"/>
+                                            </StackPanel>
+                                        </RadioButton>
                                     </DataTemplate>
                                 </ItemsControl.ItemTemplate>
                             </ItemsControl>
                         </StackPanel>
 
-                        <!-- Editor: Numeric / String Value -->
+                        <!-- Editor: Numeric / String Value with Live Validation -->
                         <StackPanel Visibility="{Binding IsValueKind, Converter={StaticResource BoolToVis}}" Margin="0,0,0,14">
                             <TextBlock Text="VALUE" FontSize="10.5" Foreground="{StaticResource TextMuted}" FontWeight="SemiBold" Margin="0,0,0,6"/>
                             <TextBox Text="{Binding EditableValue, UpdateSourceTrigger=PropertyChanged}"
@@ -563,21 +665,38 @@
                                      Padding="10,8"
                                      FontFamily="Consolas"
                                      FontSize="13"/>
+                            <TextBlock Text="{Binding ValueSummaryText}"
+                                       Visibility="{Binding HasValueSummary, Converter={StaticResource BoolToVis}}"
+                                       Foreground="{StaticResource AccentBlueLight}"
+                                       FontFamily="Consolas"
+                                       FontSize="11"
+                                       Margin="0,5,0,0"/>
+                            <Border Background="#2B1215" BorderBrush="#7F1D1D" BorderThickness="1" CornerRadius="6" Padding="8,6" Margin="0,6,0,0"
+                                    Visibility="{Binding HasValueWarning, Converter={StaticResource BoolToVis}}">
+                                <TextBlock Text="{Binding ValueWarningText}" Foreground="#FCA5A5" FontSize="11.5" TextWrapping="Wrap"/>
+                            </Border>
                             <TextBlock Text="{Binding OriginalDisplayValue, StringFormat='Original: {0}'}"
                                        Foreground="{StaticResource TextMuted}"
                                        FontSize="11.5"
-                                       Margin="0,4,0,0"/>
+                                       Margin="0,5,0,0"/>
                         </StackPanel>
+
+                        <!-- Notice: Read-Only Setting -->
+                        <Border Visibility="{Binding IsReadOnlyKind, Converter={StaticResource BoolToVis}}"
+                                Background="#CC0D0D10" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1" CornerRadius="8" Padding="11,9" Margin="0,0,0,14">
+                            <TextBlock Text="This entry has no editable Options or Value field in the NVRAM file."
+                                       Foreground="{StaticResource TextMuted}" FontSize="12" TextWrapping="Wrap"/>
+                        </Border>
 
                         <!-- Action Buttons -->
                         <StackPanel Orientation="Horizontal" Margin="0,0,0,16">
-                            <Button Style="{StaticResource ModernButton}" Click="RevertSelected_Click" Margin="0,0,8,0">
+                            <Button Style="{StaticResource ModernButton}" Click="RevertSelected_Click" IsEnabled="{Binding IsModified}" Margin="0,0,8,0">
                                 <StackPanel Orientation="Horizontal">
                                     <TextBlock Text="&#xE7A7;" FontFamily="Segoe MDL2 Assets" FontSize="11.5" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center" Margin="0,0,6,0"/>
                                     <TextBlock Text="Revert Setting" VerticalAlignment="Center"/>
                                 </StackPanel>
                             </Button>
-                            <Button Style="{StaticResource ModernButton}" Click="ResetSelectedToDefault_Click">
+                            <Button Style="{StaticResource ModernButton}" Click="ResetSelectedToDefault_Click" IsEnabled="{Binding CanResetToBiosDefault}">
                                 <StackPanel Orientation="Horizontal">
                                     <TextBlock Text="&#xE777;" FontFamily="Segoe MDL2 Assets" FontSize="11.5" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center" Margin="0,0,6,0"/>
                                     <TextBlock Text="Reset to BIOS Default" VerticalAlignment="Center"/>
@@ -606,12 +725,36 @@
                     </StackPanel>
                 </ScrollViewer>
             </Border>
+
+            <!-- Drag & Drop Visual Overlay -->
+            <Border x:Name="DragOverlay"
+                    Grid.ColumnSpan="3"
+                    Background="#DD06080E"
+                    BorderBrush="{StaticResource AccentBlue}"
+                    BorderThickness="2"
+                    Margin="12"
+                    CornerRadius="12"
+                    Visibility="Collapsed"
+                    IsHitTestVisible="False">
+                <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center">
+                    <TextBlock Text="&#xE8E5;" FontFamily="Segoe MDL2 Assets" FontSize="34" Foreground="{StaticResource AccentBlueLight}" HorizontalAlignment="Center" Margin="0,0,0,10"/>
+                    <TextBlock Text="Drop nvram.txt to open, or a .json tweak profile to apply"
+                               FontSize="16" FontWeight="SemiBold" Foreground="{StaticResource TextPrimary}" HorizontalAlignment="Center"/>
+                </StackPanel>
+            </Border>
         </Grid>
 
         <!-- Bottom Status Bar -->
         <Border Grid.Row="4" Background="{StaticResource BgSecondary}" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="0,1,0,0" Padding="14,6">
             <DockPanel LastChildFill="True">
                 <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Border Background="#CC0E0E13" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1" CornerRadius="4" Padding="6,2" Margin="0,0,10,0"
+                            Visibility="{Binding HasHiiCrc32, Converter={StaticResource BoolToVis}}"
+                            ToolTip="HIICrc32 checksum from file header">
+                        <TextBlock Text="{Binding HiiCrc32Display, StringFormat='CRC: {0}'}" FontFamily="Consolas" FontSize="11" Foreground="{StaticResource TextSecondary}"/>
+                    </Border>
+                    <TextBlock Text="{Binding FileFormatDisplay}" Foreground="{StaticResource TextMuted}" FontSize="11" VerticalAlignment="Center" Margin="0,0,12,0"
+                               Visibility="{Binding HasDocument, Converter={StaticResource BoolToVis}}"/>
                     <TextBlock Foreground="{StaticResource TextMuted}" FontSize="11.5" VerticalAlignment="Center" Margin="0,0,12,0">
                         <Run Text="Showing "/>
                         <Run Text="{Binding FilteredCount, Mode=OneWay}" Foreground="{StaticResource TextSecondary}" FontWeight="SemiBold"/>
@@ -619,20 +762,35 @@
                         <Run Text="{Binding TotalCount, Mode=OneWay}" Foreground="{StaticResource TextSecondary}" FontWeight="SemiBold"/>
                     </TextBlock>
                     <Button Style="{StaticResource ModernButton}"
+                            Padding="8,3"
+                            FontSize="11.5"
+                            Margin="0,0,6,0"
+                            Click="OpenBackupsFolder_Click"
+                            ToolTip="Open automatic BIOS backups folder">
+                        <StackPanel Orientation="Horizontal">
+                            <TextBlock Text="&#xE81C;" FontFamily="Segoe MDL2 Assets" FontSize="11" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center" Margin="0,0,5,0"/>
+                            <TextBlock Text="Backups" VerticalAlignment="Center"/>
+                        </StackPanel>
+                    </Button>
+                    <Button Style="{StaticResource ModernButton}"
                             Padding="9,3"
                             FontSize="11.5"
                             Click="LocateScewin_Click"
                             IsEnabled="{Binding CanInteract}"
-                            ToolTip="Click to select your SCEWIN_64.exe file">
+                            ToolTip="{Binding ScewinTooltip}">
                         <StackPanel Orientation="Horizontal">
                             <Ellipse Width="7" Height="7" VerticalAlignment="Center" Margin="0,0,6,0">
                                 <Ellipse.Style>
                                     <Style TargetType="Ellipse">
                                         <Setter Property="Fill" Value="{StaticResource AccentAmber}"/>
                                         <Style.Triggers>
-                                            <DataTrigger Binding="{Binding IsScewinFound}" Value="True">
+                                            <MultiDataTrigger>
+                                                <MultiDataTrigger.Conditions>
+                                                    <Condition Binding="{Binding IsScewinFound}" Value="True"/>
+                                                    <Condition Binding="{Binding HasAmiDriver}" Value="True"/>
+                                                </MultiDataTrigger.Conditions>
                                                 <Setter Property="Fill" Value="{StaticResource AccentGreen}"/>
-                                            </DataTrigger>
+                                            </MultiDataTrigger>
                                         </Style.Triggers>
                                     </Style>
                                 </Ellipse.Style>
