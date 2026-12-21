@@ -26,7 +26,7 @@ public sealed class NvramOption
     public required string Label { get; init; }
     public required bool IsFirstLine { get; init; }
     public bool IsSelected { get; set; }
-    public bool OriginalIsSelected { get; init; }
+    public bool OriginalIsSelected { get; internal set; }
 
     public string DisplayText => string.IsNullOrWhiteSpace(Label)
         ? $"[{Code}]"
@@ -38,6 +38,7 @@ public sealed class NvramQuestion
     public required int Index { get; init; }
     public required int StartLineIndex { get; init; }
     public required int EndLineIndex { get; set; }
+    internal Encoding? FileEncoding { get; init; }
 
     public string SetupQuestion { get; set; } = string.Empty;
     public string HelpString { get; set; } = string.Empty;
@@ -85,7 +86,7 @@ public sealed class NvramQuestion
             if (Kind == NvramQuestionKind.Options)
                 return FindBiosDefaultOption() is not null;
 
-            return Kind == NvramQuestionKind.NumericOrValue;
+            return Kind == NvramQuestionKind.NumericOrValue && IsAcceptable(NormalizeBiosDefaultValue());
         }
     }
 
@@ -99,13 +100,14 @@ public sealed class NvramQuestion
             if (Kind == NvramQuestionKind.Options)
             {
                 var defOpt = FindBiosDefaultOption();
-                return defOpt is not null && !defOpt.IsSelected;
+                return defOpt is not null && Options.Any(o => o.IsSelected != ReferenceEquals(o, defOpt));
             }
 
             if (Kind == NvramQuestionKind.NumericOrValue)
             {
                 var normalizedDefault = NormalizeBiosDefaultValue();
-                return !string.Equals(CurrentValue.Trim(), normalizedDefault, StringComparison.OrdinalIgnoreCase);
+                return !SameNumber(CurrentValue, normalizedDefault)
+                    && !string.Equals(CurrentValue.Trim(), normalizedDefault, StringComparison.OrdinalIgnoreCase);
             }
 
             return false;
@@ -118,8 +120,7 @@ public sealed class NvramQuestion
         {
             if (Kind == NvramQuestionKind.Options)
             {
-                var selected = Options.FirstOrDefault(o => o.IsSelected);
-                return selected?.DisplayText ?? "(none)";
+                return DescribeSelection(Options.Where(o => o.IsSelected));
             }
             if (Kind == NvramQuestionKind.NumericOrValue)
             {
@@ -135,8 +136,7 @@ public sealed class NvramQuestion
         {
             if (Kind == NvramQuestionKind.Options)
             {
-                var selected = Options.FirstOrDefault(o => o.OriginalIsSelected);
-                return selected?.DisplayText ?? "(none)";
+                return DescribeSelection(Options.Where(o => o.OriginalIsSelected));
             }
             if (Kind == NvramQuestionKind.NumericOrValue)
             {
@@ -144,6 +144,65 @@ public sealed class NvramQuestion
             }
             return "(read-only)";
         }
+    }
+
+    /// <summary>The selected option, or null when zero or several options carry a star.</summary>
+    internal NvramOption? SelectedOption
+    {
+        get
+        {
+            var selected = Options.Where(o => o.IsSelected).Take(2).ToList();
+            return selected.Count == 1 ? selected[0] : null;
+        }
+    }
+
+    public bool IsValid => !IsModified || ValidateCurrentValue().IsValid;
+
+    // An original value is always fine to write back, even when it breaks the rules for new values.
+    internal bool IsAcceptable(string value) =>
+        string.Equals(value, OriginalValue, StringComparison.Ordinal) || Validate(value).IsValid;
+
+    internal void Select(NvramOption option)
+    {
+        foreach (var opt in Options)
+            opt.IsSelected = ReferenceEquals(opt, option);
+    }
+
+    internal void AcceptChanges()
+    {
+        foreach (var opt in Options)
+            opt.OriginalIsSelected = opt.IsSelected;
+        OriginalValue = CurrentValue;
+    }
+
+    /// <summary>
+    /// Finds the option that means the same thing in another file. A same code with a different
+    /// label is no match: after a BIOS update the code can stand for another setting.
+    /// </summary>
+    internal NvramOption? MatchOption(string? code, string? label)
+    {
+        code = code?.Trim() ?? string.Empty;
+        label = label?.Trim() ?? string.Empty;
+
+        var sameCode = Options.Where(o => string.Equals(o.Code, code, StringComparison.OrdinalIgnoreCase)).ToList();
+        var exact = sameCode.FirstOrDefault(o => string.Equals(o.Label, label, StringComparison.OrdinalIgnoreCase));
+        if (exact is not null)
+            return exact;
+
+        if (label.Length > 0)
+        {
+            var sameLabel = Options.Where(o => string.Equals(o.Label, label, StringComparison.OrdinalIgnoreCase)).ToList();
+            if (sameLabel.Count == 1)
+                return sameLabel[0];
+        }
+
+        return sameCode.Count == 1 && (label.Length == 0 || sameCode[0].Label.Length == 0) ? sameCode[0] : null;
+    }
+
+    private static string DescribeSelection(IEnumerable<NvramOption> selected)
+    {
+        var text = string.Join(", ", selected.Select(o => o.DisplayText));
+        return text.Length == 0 ? "(none)" : text;
     }
 
     public void RevertToOriginal()
@@ -171,8 +230,7 @@ public sealed class NvramQuestion
             var match = FindBiosDefaultOption();
             if (match is not null)
             {
-                foreach (var opt in Options)
-                    opt.IsSelected = ReferenceEquals(opt, match);
+                Select(match);
                 return true;
             }
             return false;
@@ -180,7 +238,10 @@ public sealed class NvramQuestion
 
         if (Kind == NvramQuestionKind.NumericOrValue)
         {
-            CurrentValue = NormalizeBiosDefaultValue();
+            var value = NormalizeBiosDefaultValue();
+            if (!IsAcceptable(value))
+                return false;
+            CurrentValue = value;
             return true;
         }
 
@@ -199,10 +260,12 @@ public sealed class NvramQuestion
             if (closeIdx > 1)
             {
                 var code = trimmed[1..closeIdx];
-                var byCode = Options.FirstOrDefault(o =>
-                    string.Equals(o.Code, code, StringComparison.OrdinalIgnoreCase));
-                if (byCode is not null)
-                    return byCode;
+                var label = trimmed[(closeIdx + 1)..].Trim();
+                var byCode = Options.Where(o => string.Equals(o.Code, code, StringComparison.OrdinalIgnoreCase)).ToList();
+                var match = byCode.FirstOrDefault(o => string.Equals(o.Label, label, StringComparison.OrdinalIgnoreCase))
+                    ?? (byCode.Count == 1 ? byCode[0] : null);
+                if (match is not null)
+                    return match;
             }
         }
 
@@ -210,89 +273,148 @@ public sealed class NvramQuestion
             string.Equals(o.Label, trimmed, StringComparison.OrdinalIgnoreCase));
     }
 
-    public string NormalizeBiosDefaultValue()
-    {
-        var def = BiosDefault.Trim();
-        var orig = OriginalValue.Trim();
-        var origWrapped = orig.StartsWith('<') && orig.EndsWith('>') && orig.Length >= 2;
-        var defWrapped = def.StartsWith('<') && def.EndsWith('>') && def.Length >= 2;
+    public string NormalizeBiosDefaultValue() => MatchBrackets(BiosDefault);
 
-        if (origWrapped && !defWrapped)
-            return $"<{def}>";
-        if (!origWrapped && defWrapped)
-            return def[1..^1];
-        return def;
+    /// <summary>Adds or removes angle brackets so the value looks like the original one.</summary>
+    internal string MatchBrackets(string value)
+    {
+        value = value.Trim();
+        var original = OriginalValue.Trim();
+        if (original.Length == 0 || IsWrapped(original) == IsWrapped(value))
+            return value;
+        return IsWrapped(value) ? value[1..^1] : $"<{value}>";
     }
 
     public ValueValidationInfo ValidateCurrentValue()
     {
+        if (Kind == NvramQuestionKind.Options && IsModified && SelectedOption is null)
+            return new ValueValidationInfo(false, false, null, "Exactly one option must be selected.", null, null, null);
         if (Kind != NvramQuestionKind.NumericOrValue)
             return new ValueValidationInfo(false, true, null, null, null, null, null);
+        return Validate(CurrentValue);
+    }
 
+    internal ValueValidationInfo Validate(string value)
+    {
         int? widthBytes = null;
-        if (!string.IsNullOrWhiteSpace(Width) &&
-            int.TryParse(Width.Trim(), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var wb) &&
-            wb > 0 && wb <= 8)
+        if (int.TryParse(Width.Trim(), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var wb) &&
+            wb is > 0 and <= 8)
         {
             widthBytes = wb;
         }
 
-        ulong? maxAllowed = widthBytes switch
-        {
-            1 => byte.MaxValue,
-            2 => ushort.MaxValue,
-            4 => uint.MaxValue,
-            8 => ulong.MaxValue,
-            int n when n > 0 && n < 8 => (1UL << (n * 8)) - 1UL,
-            _ => null
-        };
+        ulong? maxAllowed = widthBytes is int n ? ulong.MaxValue >> (64 - n * 8) : null;
 
-        var raw = CurrentValue.Trim();
-        if (string.IsNullOrEmpty(raw))
-        {
-            return new ValueValidationInfo(false, false, null, "Value cannot be empty.", null, maxAllowed, widthBytes);
-        }
+        ValueValidationInfo Result(bool isNumeric, string? warning, string? summary = null, ulong? number = null) =>
+            new(isNumeric, warning is null, summary, warning, number, maxAllowed, widthBytes);
 
-        var origTrim = OriginalValue.Trim();
-        var expectedWrapped = origTrim.StartsWith('<') && origTrim.EndsWith('>');
-        var isWrapped = raw.StartsWith('<') && raw.EndsWith('>') && raw.Length >= 2;
+        if (FindUnsafeText(value) is string unsafeText)
+            return Result(false, unsafeText);
 
+        var raw = value.Trim();
+        var inner = Unwrap(raw);
+        if (inner.Length == 0)
+            return Result(false, "Value cannot be empty.");
+
+        var original = OriginalValue.Trim();
         string? formatWarning = null;
-        if (expectedWrapped && !isWrapped)
+        if (original.Length > 0 && IsWrapped(original) != IsWrapped(raw))
         {
-            formatWarning = "Original value used angle brackets (e.g. <0>); SCEWIN may require <...> formatting.";
+            formatWarning = IsWrapped(original)
+                ? "Original value used angle brackets (e.g. <0>); SCEWIN may require <...> formatting."
+                : "Original value had no angle brackets; remove < and >.";
         }
 
-        var inner = isWrapped ? raw[1..^1].Trim() : raw;
-        if (TryParseUnsignedInteger(inner, out var numVal))
+        var originalInner = Unwrap(original);
+        var defaultInner = Unwrap(BiosDefault);
+        var isBareHex = IsBareHex(originalInner, widthBytes);
+        var isSigned = IsNegativeNumber(originalInner) || IsNegativeNumber(defaultInner);
+        // An empty original says nothing about the type, so the BIOS default decides.
+        var expectsNumber = isBareHex || isSigned
+            || TryParseUnsignedInteger(originalInner.Length > 0 ? originalInner : defaultInner, out _);
+
+        if (originalInner.Length > 0 && !expectsNumber)
+            return Result(false, formatWarning);
+
+        if (isSigned && IsNegativeNumber(inner))
         {
-            var rangeStr = maxAllowed.HasValue
-                ? $"Range: 0–{maxAllowed.Value:N0} ({widthBytes}B)"
-                : null;
-            var summary = rangeStr is not null
-                ? $"Dec: {numVal:N0}  ·  Hex: 0x{numVal:X}  ·  {rangeStr}"
-                : $"Dec: {numVal:N0}  ·  Hex: 0x{numVal:X}";
-
-            if (maxAllowed.HasValue && numVal > maxAllowed.Value)
-            {
-                var warn = $"Value {numVal:N0} exceeds {widthBytes}-byte maximum ({maxAllowed.Value:N0} / 0x{maxAllowed.Value:X}).";
-                return new ValueValidationInfo(true, false, summary, warn, numVal, maxAllowed, widthBytes);
-            }
-
-            return new ValueValidationInfo(true, formatWarning is null, summary, formatWarning, numVal, maxAllowed, widthBytes);
+            var limit = 1UL << ((widthBytes ?? 8) * 8 - 1);
+            TryParseUnsignedInteger(inner[1..], out var magnitude);
+            return Result(true, magnitude > limit ? $"Value is below the minimum of -{limit:N0}." : formatWarning, $"Dec: {inner}");
         }
 
-        return new ValueValidationInfo(false, formatWarning is null, null, formatWarning, null, maxAllowed, widthBytes);
+        ulong number;
+        if (isBareHex)
+        {
+            var digits = inner.StartsWith("0x", StringComparison.OrdinalIgnoreCase) ? inner[2..] : inner;
+            if (!ulong.TryParse(digits, NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out number))
+                return Result(false, "Original value is hex; use only 0-9 and A-F.");
+        }
+        else if (!TryParseUnsignedInteger(inner, out number))
+        {
+            if (!expectsNumber)
+                return Result(false, formatWarning);
+            return Result(false, inner.StartsWith('-')
+                ? "Negative values are not allowed here."
+                : "Not a valid number. Use decimal digits, or hex with a 0x prefix.");
+        }
+
+        var summary = $"Dec: {number:N0}  \u00B7  Hex: 0x{number:X}";
+        if (maxAllowed is ulong max)
+        {
+            summary += $"  \u00B7  Range: 0 to {max:N0} ({widthBytes}B)";
+            if (number > max)
+                return Result(true, $"Value {number:N0} exceeds {widthBytes}-byte maximum ({max:N0} / 0x{max:X}).", summary, number);
+        }
+        return Result(true, formatWarning, summary, number);
     }
 
-    private static bool TryParseUnsignedInteger(string text, out ulong value)
+    /// <summary>Returns a warning when the text would break the file structure, else null.</summary>
+    internal string? FindUnsafeText(string value)
     {
-        if (text.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+        if (value.Any(char.IsControl))
+            return "Value cannot contain line breaks, tabs or other control characters.";
+        if (value.Contains("//", StringComparison.Ordinal))
+            return "Value cannot contain //, it starts a comment.";
+        if (FileEncoding is not null)
         {
-            return ulong.TryParse(text[2..], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out value);
+            try
+            {
+                ScewinWriter.ToStrict(FileEncoding).GetByteCount(value);
+            }
+            catch (EncoderFallbackException)
+            {
+                return "Value contains a character that this file's encoding cannot store.";
+            }
         }
-        return ulong.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out value);
+        return null;
     }
+
+    internal static bool SameNumber(string a, string b) =>
+        TryParseUnsignedInteger(Unwrap(a), out var x) && TryParseUnsignedInteger(Unwrap(b), out var y) && x == y;
+
+    private static bool IsWrapped(string text) => text.Length >= 2 && text[0] == '<' && text[^1] == '>';
+
+    private static string Unwrap(string text)
+    {
+        text = text.Trim();
+        return IsWrapped(text) ? text[1..^1].Trim() : text;
+    }
+
+    // "1F" in a 1-byte setting is hex. Without a digit or a fitting width it may be a word like "FADE".
+    private static bool IsBareHex(string text, int? widthBytes) =>
+        !TryParseUnsignedInteger(text, out _)
+        && text.Length <= widthBytes * 2
+        && text.Any(char.IsAsciiDigit)
+        && text.All(char.IsAsciiHexDigit);
+
+    private static bool IsNegativeNumber(string text) =>
+        text.StartsWith('-') && TryParseUnsignedInteger(text[1..], out _);
+
+    private static bool TryParseUnsignedInteger(string text, out ulong value) =>
+        text.StartsWith("0x", StringComparison.OrdinalIgnoreCase)
+            ? ulong.TryParse(text[2..], NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out value)
+            : ulong.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out value);
 }
 
 public sealed class NvramDocument
@@ -304,9 +426,22 @@ public sealed class NvramDocument
     public string EncodingDisplayName { get; init; } = "UTF-8";
     public string HiiCrc32 { get; set; } = string.Empty;
     public List<string> RawLines { get; } = [];
+    /// <summary>The ending of each line in RawLines. Empty for a last line without newline.</summary>
+    public List<string> LineEndings { get; } = [];
     public List<NvramQuestion> Questions { get; } = [];
     public string HeaderSummary { get; set; } = string.Empty;
 
     public int ModifiedCount => Questions.Count(q => q.IsModified);
     public int NonDefaultCount => Questions.Count(q => q.IsDifferentFromBiosDefault);
+    public IEnumerable<NvramQuestion> InvalidQuestions => Questions.Where(q => !q.IsValid);
+
+    /// <summary>Makes the current state the new original. Call after a successful save.</summary>
+    public void AcceptChanges()
+    {
+        foreach (var q in Questions.Where(q => q.IsModified))
+        {
+            ScewinWriter.ApplyQuestionToLines(this, q, RawLines, 0);
+            q.AcceptChanges();
+        }
+    }
 }

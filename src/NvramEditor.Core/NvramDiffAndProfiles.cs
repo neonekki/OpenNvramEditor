@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace NvramEditor.Core;
 
@@ -23,8 +24,7 @@ public sealed record NvramDiffEntry(
         Status == NvramDiffStatus.Changed
         && CurrentQuestion is not null
         && OtherQuestion is not null
-        && CurrentQuestion.Kind == OtherQuestion.Kind
-        && CurrentQuestion.Kind != NvramQuestionKind.ReadOnlyOrUnknown;
+        && NvramComparer.CanApply(CurrentQuestion, OtherQuestion);
 }
 
 public static class NvramComparer
@@ -32,41 +32,37 @@ public static class NvramComparer
     public static List<NvramDiffEntry> Compare(NvramDocument current, NvramDocument other)
     {
         var results = new List<NvramDiffEntry>();
-        var otherByKey = new Dictionary<string, NvramQuestion>(StringComparer.OrdinalIgnoreCase);
-        var otherByUniqueName = new Dictionary<string, NvramQuestion>(StringComparer.OrdinalIgnoreCase);
-
-        foreach (var q in other.Questions)
-        {
-            otherByKey.TryAdd(q.UniqueKey, q);
-            if (!q.HasDuplicateName)
-                otherByUniqueName.TryAdd(q.SetupQuestion, q);
-        }
-
+        var otherByKey = GroupByKey(other);
+        var otherByUniqueName = IndexUniqueNames(other);
+        var seen = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         var matchedOther = new HashSet<NvramQuestion>();
 
         foreach (var cq in current.Questions)
         {
+            // Dumps can repeat a question with the same key. The nth one here pairs with the nth one there.
+            var occurrence = seen.GetValueOrDefault(cq.UniqueKey);
+            seen[cq.UniqueKey] = occurrence + 1;
+
             NvramQuestion? oq = null;
-            if (otherByKey.TryGetValue(cq.UniqueKey, out var exact))
-            {
-                oq = exact;
-            }
-            else if (!cq.HasDuplicateName && otherByUniqueName.TryGetValue(cq.SetupQuestion, out var byName))
-            {
-                oq = byName;
-            }
+            if (otherByKey.TryGetValue(cq.UniqueKey, out var sameKey))
+                oq = occurrence < sameKey.Count ? sameKey[occurrence] : null;
+            else if (!cq.HasDuplicateName)
+                oq = otherByUniqueName.GetValueOrDefault(cq.SetupQuestion);
 
             if (oq is null)
             {
                 results.Add(new NvramDiffEntry(
                     cq.SetupQuestion, cq.Token, cq.Offset,
-                    cq.CurrentDisplayValue, "—",
+                    cq.CurrentDisplayValue, "(missing)",
                     NvramDiffStatus.OnlyInCurrent, cq, null));
                 continue;
             }
 
             matchedOther.Add(oq);
-            if (!string.Equals(cq.CurrentDisplayValue, oq.CurrentDisplayValue, StringComparison.Ordinal))
+            var sameNumber = cq.Kind == NvramQuestionKind.NumericOrValue
+                && oq.Kind == NvramQuestionKind.NumericOrValue
+                && NvramQuestion.SameNumber(cq.CurrentValue, oq.CurrentValue);
+            if (!sameNumber && !string.Equals(cq.CurrentDisplayValue, oq.CurrentDisplayValue, StringComparison.Ordinal))
             {
                 results.Add(new NvramDiffEntry(
                     cq.SetupQuestion, cq.Token, cq.Offset,
@@ -81,7 +77,7 @@ public static class NvramComparer
             {
                 results.Add(new NvramDiffEntry(
                     oq.SetupQuestion, oq.Token, oq.Offset,
-                    "—", oq.CurrentDisplayValue,
+                    "(missing)", oq.CurrentDisplayValue,
                     NvramDiffStatus.OnlyInOther, null, oq));
             }
         }
@@ -89,43 +85,42 @@ public static class NvramComparer
         return results;
     }
 
-    public static bool TryApplyValueFrom(NvramQuestion target, NvramQuestion source)
+    internal static bool CanApply(NvramQuestion target, NvramQuestion source)
     {
         if (target.Kind != source.Kind)
             return false;
 
-        if (target.Kind == NvramQuestionKind.Options)
+        return target.Kind switch
         {
-            var srcSelected = source.Options.FirstOrDefault(o => o.IsSelected);
-            if (srcSelected is null)
-                return false;
-
-            var match = target.Options.FirstOrDefault(o =>
-                            string.Equals(o.Code, srcSelected.Code, StringComparison.OrdinalIgnoreCase) &&
-                            string.Equals(o.Label, srcSelected.Label, StringComparison.OrdinalIgnoreCase))
-                        ?? target.Options.FirstOrDefault(o =>
-                            string.Equals(o.Code, srcSelected.Code, StringComparison.OrdinalIgnoreCase))
-                        ?? target.Options.FirstOrDefault(o =>
-                            !string.IsNullOrWhiteSpace(srcSelected.Label) &&
-                            string.Equals(o.Label, srcSelected.Label, StringComparison.OrdinalIgnoreCase));
-
-            if (match is null)
-                return false;
-
-            foreach (var opt in target.Options)
-                opt.IsSelected = ReferenceEquals(opt, match);
-
-            return true;
-        }
-
-        if (target.Kind == NvramQuestionKind.NumericOrValue)
-        {
-            target.CurrentValue = source.CurrentValue;
-            return true;
-        }
-
-        return false;
+            NvramQuestionKind.Options =>
+                source.SelectedOption is { } selected && target.MatchOption(selected.Code, selected.Label) is not null,
+            NvramQuestionKind.NumericOrValue => target.IsAcceptable(target.MatchBrackets(source.CurrentValue)),
+            _ => false
+        };
     }
+
+    /// <summary>Returns false and leaves the target unchanged when the value does not fit it.</summary>
+    public static bool TryApplyValueFrom(NvramQuestion target, NvramQuestion source)
+    {
+        if (!CanApply(target, source))
+            return false;
+
+        if (target.Kind == NvramQuestionKind.Options)
+            target.Select(target.MatchOption(source.SelectedOption!.Code, source.SelectedOption.Label)!);
+        else
+            target.CurrentValue = target.MatchBrackets(source.CurrentValue);
+        return true;
+    }
+
+    internal static Dictionary<string, List<NvramQuestion>> GroupByKey(NvramDocument doc) =>
+        doc.Questions
+            .GroupBy(q => q.UniqueKey, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.ToList(), StringComparer.OrdinalIgnoreCase);
+
+    internal static Dictionary<string, NvramQuestion> IndexUniqueNames(NvramDocument doc) =>
+        doc.Questions
+            .Where(q => !q.HasDuplicateName && q.SetupQuestion.Length > 0)
+            .ToDictionary(q => q.SetupQuestion, StringComparer.OrdinalIgnoreCase);
 }
 
 public sealed class NvramTweakEntry
@@ -138,11 +133,23 @@ public sealed class NvramTweakEntry
     public string? OptionLabel { get; set; }
     public string? Value { get; set; }
     public string? OriginalDisplayValue { get; set; }
+
+    /// <summary>1-based position among questions with the same key. Null when the key was unique or the profile is old.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? Occurrence { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? OccurrenceCount { get; set; }
+
+    /// <summary>The source file had several questions with this name, so a match by name alone is unsafe.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool HasDuplicateName { get; set; }
 }
 
 public sealed class NvramTweakProfile
 {
-    public int FormatVersion { get; set; } = 1;
+    public const int SupportedFormatVersion = 1;
+
+    public int FormatVersion { get; set; } = SupportedFormatVersion;
     public string Name { get; set; } = "BIOS Tweaks Profile";
     public DateTime CreatedUtc { get; set; } = DateTime.UtcNow;
     public string? SourceHiiCrc32 { get; set; }
@@ -177,35 +184,39 @@ public static class NvramProfileService
             ? doc.Questions.Where(q => q.IsModified)
             : doc.Questions.Where(q => q.IsDifferentFromBiosDefault);
 
+        var byKey = NvramComparer.GroupByKey(doc);
+
         foreach (var q in sourceQuestions)
         {
+            var entry = new NvramTweakEntry
+            {
+                SetupQuestion = q.SetupQuestion,
+                Token = q.Token,
+                Offset = q.Offset,
+                Kind = q.Kind.ToString(),
+                OriginalDisplayValue = q.OriginalDisplayValue,
+                HasDuplicateName = q.HasDuplicateName
+            };
+
             if (q.Kind == NvramQuestionKind.Options)
             {
-                var selected = q.Options.FirstOrDefault(o => o.IsSelected);
-                if (selected is null) continue;
-                profile.Entries.Add(new NvramTweakEntry
-                {
-                    SetupQuestion = q.SetupQuestion,
-                    Token = q.Token,
-                    Offset = q.Offset,
-                    Kind = nameof(NvramQuestionKind.Options),
-                    OptionCode = selected.Code,
-                    OptionLabel = selected.Label,
-                    OriginalDisplayValue = q.OriginalDisplayValue
-                });
+                if (q.SelectedOption is not { } selected) continue;
+                entry.OptionCode = selected.Code;
+                entry.OptionLabel = selected.Label;
             }
-            else if (q.Kind == NvramQuestionKind.NumericOrValue)
+            else
             {
-                profile.Entries.Add(new NvramTweakEntry
-                {
-                    SetupQuestion = q.SetupQuestion,
-                    Token = q.Token,
-                    Offset = q.Offset,
-                    Kind = nameof(NvramQuestionKind.NumericOrValue),
-                    Value = q.CurrentValue,
-                    OriginalDisplayValue = q.OriginalDisplayValue
-                });
+                entry.Value = q.CurrentValue;
             }
+
+            var sameKey = byKey[q.UniqueKey];
+            if (sameKey.Count > 1)
+            {
+                entry.Occurrence = sameKey.IndexOf(q) + 1;
+                entry.OccurrenceCount = sameKey.Count;
+            }
+
+            profile.Entries.Add(entry);
         }
 
         return profile;
@@ -214,104 +225,136 @@ public static class NvramProfileService
     public static string SerializeProfile(NvramTweakProfile profile) =>
         JsonSerializer.Serialize(profile, JsonOptions);
 
-    public static NvramTweakProfile DeserializeProfile(string json) =>
-        JsonSerializer.Deserialize<NvramTweakProfile>(json, JsonOptions)
-        ?? throw new InvalidDataException("Invalid tweak profile JSON.");
+    /// <exception cref="InvalidDataException">The text is not a usable profile.</exception>
+    public static NvramTweakProfile DeserializeProfile(string json)
+    {
+        NvramTweakProfile? profile;
+        try
+        {
+            profile = JsonSerializer.Deserialize<NvramTweakProfile>(json, JsonOptions);
+        }
+        catch (JsonException ex)
+        {
+            throw new InvalidDataException($"This is not a valid tweak profile: {ex.Message}", ex);
+        }
+
+        if (profile?.Entries is null)
+            throw new InvalidDataException("This tweak profile has no list of entries.");
+        if (profile.FormatVersion != NvramTweakProfile.SupportedFormatVersion)
+            throw new InvalidDataException($"Tweak profile format version {profile.FormatVersion} is not supported.");
+
+        profile.Name ??= string.Empty;
+        for (var i = 0; i < profile.Entries.Count; i++)
+        {
+            if (profile.Entries[i] is not { SetupQuestion: not null, Token: not null, Offset: not null, Kind: not null })
+                throw new InvalidDataException($"Tweak profile entry {i + 1} is empty or has missing fields.");
+        }
+
+        return profile;
+    }
 
     public static ProfileApplyResult ApplyProfile(NvramDocument doc, NvramTweakProfile profile)
     {
-        var byKey = new Dictionary<string, NvramQuestion>(StringComparer.OrdinalIgnoreCase);
-        var byUniqueName = new Dictionary<string, NvramQuestion>(StringComparer.OrdinalIgnoreCase);
+        var byKey = NvramComparer.GroupByKey(doc);
+        var byUniqueName = NvramComparer.IndexUniqueNames(doc);
 
-        foreach (var q in doc.Questions)
-        {
-            byKey.TryAdd(q.UniqueKey, q);
-            if (!q.HasDuplicateName)
-                byUniqueName.TryAdd(q.SetupQuestion, q);
-        }
+        // Old profiles carry no duplicate flag, but two keys under one name prove the source had duplicates.
+        var ambiguousNames = profile.Entries
+            .GroupBy(e => e.SetupQuestion, StringComparer.OrdinalIgnoreCase)
+            .Where(g => g.Any(e => e.HasDuplicateName) || g.Select(KeyOf).Distinct(StringComparer.OrdinalIgnoreCase).Count() > 1)
+            .Select(g => g.Key)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
         var applied = 0;
         var unchanged = 0;
         var skipped = 0;
         var messages = new List<string>();
 
+        void Skip(NvramTweakEntry entry, string reason)
+        {
+            skipped++;
+            messages.Add($"[Skipped] '{entry.SetupQuestion}' (Token={entry.Token}, Offset={entry.Offset}): {reason}");
+        }
+
         foreach (var entry in profile.Entries)
         {
-            var key = $"{entry.SetupQuestion}|{entry.Token}|{entry.Offset}";
             NvramQuestion? target = null;
-            var matchedByFallback = false;
+            var via = string.Empty;
 
-            if (byKey.TryGetValue(key, out var exact))
+            if (byKey.TryGetValue(KeyOf(entry), out var sameKey))
             {
-                target = exact;
+                if (sameKey.Count != (entry.OccurrenceCount ?? 1))
+                {
+                    Skip(entry, $"this file has {sameKey.Count} identical questions, so the right one is unclear.");
+                    continue;
+                }
+                target = sameKey.ElementAtOrDefault((entry.Occurrence ?? 1) - 1);
             }
-            else if (byUniqueName.TryGetValue(entry.SetupQuestion, out var byName))
+            else if (!ambiguousNames.Contains(entry.SetupQuestion))
             {
-                target = byName;
-                matchedByFallback = true;
+                target = byUniqueName.GetValueOrDefault(entry.SetupQuestion);
+                via = " (matched by name)";
             }
 
             if (target is null)
             {
-                skipped++;
-                messages.Add($"[Skipped] '{entry.SetupQuestion}' (Token={entry.Token}, Offset={entry.Offset}) not found.");
+                Skip(entry, "not found.");
                 continue;
             }
 
-            if (target.Kind == NvramQuestionKind.Options &&
-                string.Equals(entry.Kind, nameof(NvramQuestionKind.Options), StringComparison.OrdinalIgnoreCase))
+            if (!string.Equals(entry.Kind, target.Kind.ToString(), StringComparison.OrdinalIgnoreCase))
             {
-                var match = target.Options.FirstOrDefault(o =>
-                                string.Equals(o.Code, entry.OptionCode, StringComparison.OrdinalIgnoreCase) &&
-                                string.Equals(o.Label, entry.OptionLabel, StringComparison.OrdinalIgnoreCase))
-                            ?? target.Options.FirstOrDefault(o =>
-                                !string.IsNullOrWhiteSpace(entry.OptionLabel) &&
-                                string.Equals(o.Label, entry.OptionLabel, StringComparison.OrdinalIgnoreCase))
-                            ?? target.Options.FirstOrDefault(o =>
-                                string.Equals(o.Code, entry.OptionCode, StringComparison.OrdinalIgnoreCase));
+                Skip(entry, "setting kind mismatch.");
+                continue;
+            }
 
+            if (target.Kind == NvramQuestionKind.Options)
+            {
+                var match = target.MatchOption(entry.OptionCode, entry.OptionLabel);
                 if (match is null)
                 {
-                    skipped++;
-                    messages.Add($"[Skipped] '{entry.SetupQuestion}': option [{entry.OptionCode}] {entry.OptionLabel} not found.");
+                    Skip(entry, $"option [{entry.OptionCode}] {entry.OptionLabel} not found.");
                     continue;
                 }
 
-                if (match.IsSelected)
+                if (ReferenceEquals(match, target.SelectedOption))
                 {
                     unchanged++;
                     continue;
                 }
 
-                foreach (var opt in target.Options)
-                    opt.IsSelected = ReferenceEquals(opt, match);
-
-                applied++;
-                var via = matchedByFallback ? " (matched by name)" : string.Empty;
-                messages.Add($"[Applied] '{target.SetupQuestion}' → {match.DisplayText}{via}");
+                target.Select(match);
             }
-            else if (target.Kind == NvramQuestionKind.NumericOrValue &&
-                     string.Equals(entry.Kind, nameof(NvramQuestionKind.NumericOrValue), StringComparison.OrdinalIgnoreCase) &&
-                     entry.Value is not null)
+            else if (target.Kind == NvramQuestionKind.NumericOrValue && entry.Value is not null)
             {
-                if (string.Equals(target.CurrentValue, entry.Value, StringComparison.Ordinal))
+                var value = target.MatchBrackets(entry.Value);
+                if (string.Equals(target.CurrentValue, value, StringComparison.Ordinal) ||
+                    NvramQuestion.SameNumber(target.CurrentValue, value))
                 {
                     unchanged++;
                     continue;
                 }
 
-                target.CurrentValue = entry.Value;
-                applied++;
-                var via = matchedByFallback ? " (matched by name)" : string.Empty;
-                messages.Add($"[Applied] '{target.SetupQuestion}' → {entry.Value}{via}");
+                if (!target.IsAcceptable(value))
+                {
+                    Skip(entry, $"value rejected. {target.Validate(value).WarningText}");
+                    continue;
+                }
+
+                target.CurrentValue = value;
             }
             else
             {
-                skipped++;
-                messages.Add($"[Skipped] '{entry.SetupQuestion}': setting kind mismatch.");
+                Skip(entry, "no value to apply.");
+                continue;
             }
+
+            applied++;
+            messages.Add($"[Applied] '{target.SetupQuestion}' → {target.CurrentDisplayValue}{via}");
         }
 
         return new ProfileApplyResult(applied, unchanged, skipped, messages);
     }
+
+    private static string KeyOf(NvramTweakEntry entry) => $"{entry.SetupQuestion}|{entry.Token}|{entry.Offset}";
 }

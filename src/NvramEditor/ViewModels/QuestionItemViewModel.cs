@@ -5,7 +5,8 @@ using NvramEditor.Core;
 
 namespace NvramEditor.ViewModels;
 
-public sealed record QuestionStateSnapshot(string? SelectedOptionCode, string Value);
+// The option is stored by index because codes can repeat inside one question. -1 means none selected.
+public sealed record QuestionStateSnapshot(int SelectedOptionIndex, string Value);
 
 public sealed class OptionItemViewModel : INotifyPropertyChanged
 {
@@ -31,22 +32,16 @@ public sealed class OptionItemViewModel : INotifyPropertyChanged
         get => _model.IsSelected;
         set
         {
-            if (_model.IsSelected == value) return;
-            if (value)
-            {
-                _onSelected(this);
-            }
-            else
-            {
-                _model.IsSelected = false;
-                OnPropertyChanged();
-            }
+            // A radio group unchecks the old button before it checks the new one. Acting on that false
+            // would record "nothing selected" as the state to undo to.
+            if (value && !_model.IsSelected) _onSelected(this);
         }
     }
 
     public void SyncFromModel()
     {
         OnPropertyChanged(nameof(IsSelected));
+        OnPropertyChanged(nameof(IsOriginal));
     }
 
     public event PropertyChangedEventHandler? PropertyChanged;
@@ -58,16 +53,16 @@ public sealed class QuestionItemViewModel : INotifyPropertyChanged
 {
     private readonly NvramQuestion _model;
     private readonly NvramDocument _doc;
-    private readonly Action<QuestionItemViewModel, QuestionStateSnapshot, QuestionStateSnapshot, string> _onEditCommitted;
+    private readonly Action<QuestionItemViewModel, QuestionStateSnapshot, QuestionStateSnapshot, string, bool> _onEditCommitted;
     private readonly Action<QuestionItemViewModel> _onPinToggled;
     private bool _isPinned;
-    private bool _suppressEditRecording;
+    private string? _searchIndex;
 
     public QuestionItemViewModel(
         NvramQuestion model,
         NvramDocument doc,
         bool isPinned,
-        Action<QuestionItemViewModel, QuestionStateSnapshot, QuestionStateSnapshot, string> onEditCommitted,
+        Action<QuestionItemViewModel, QuestionStateSnapshot, QuestionStateSnapshot, string, bool> onEditCommitted,
         Action<QuestionItemViewModel> onPinToggled)
     {
         _model = model;
@@ -126,12 +121,8 @@ public sealed class QuestionItemViewModel : INotifyPropertyChanged
             if (string.Equals(_model.CurrentValue, value, StringComparison.Ordinal)) return;
             var before = CaptureSnapshot();
             _model.CurrentValue = value;
-            var after = CaptureSnapshot();
             NotifyAllStateChanged();
-            if (!_suppressEditRecording)
-            {
-                _onEditCommitted(this, before, after, $"Edit '{SetupQuestion}'");
-            }
+            _onEditCommitted(this, before, CaptureSnapshot(), $"Edit '{SetupQuestion}'", true);
         }
     }
 
@@ -142,89 +133,60 @@ public sealed class QuestionItemViewModel : INotifyPropertyChanged
 
     public string RawPreview => ScewinWriter.FormatQuestionPreview(_doc, _model);
 
-    public QuestionStateSnapshot CaptureSnapshot()
-    {
-        var selectedCode = _model.Options.FirstOrDefault(o => o.IsSelected)?.Code;
-        return new QuestionStateSnapshot(selectedCode, _model.CurrentValue);
-    }
+    public QuestionStateSnapshot CaptureSnapshot() =>
+        new(_model.Options.FindIndex(o => o.IsSelected), _model.CurrentValue);
 
     public void ApplySnapshotSilently(QuestionStateSnapshot snapshot)
     {
-        _suppressEditRecording = true;
-        try
+        if (_model.Kind == NvramQuestionKind.Options)
         {
-            if (_model.Kind == NvramQuestionKind.Options)
-            {
-                foreach (var opt in _model.Options)
-                {
-                    opt.IsSelected = snapshot.SelectedOptionCode is not null &&
-                                     string.Equals(opt.Code, snapshot.SelectedOptionCode, StringComparison.OrdinalIgnoreCase);
-                }
-            }
-            else if (_model.Kind == NvramQuestionKind.NumericOrValue)
-            {
-                _model.CurrentValue = snapshot.Value;
-            }
+            for (var i = 0; i < _model.Options.Count; i++)
+                _model.Options[i].IsSelected = i == snapshot.SelectedOptionIndex;
+        }
+        else if (_model.Kind == NvramQuestionKind.NumericOrValue)
+        {
+            _model.CurrentValue = snapshot.Value;
+        }
 
-            SyncFromModel();
-        }
-        finally
-        {
-            _suppressEditRecording = false;
-        }
+        SyncFromModel();
     }
 
     public void SyncFromModel()
     {
         foreach (var opt in Options) opt.SyncFromModel();
         OnPropertyChanged(nameof(EditableValue));
+        OnPropertyChanged(nameof(OriginalDisplayValue));
         NotifyAllStateChanged();
     }
 
-    private void OnOptionSelected(OptionItemViewModel selected)
+    private void OnOptionSelected(OptionItemViewModel selected) => Commit($"Change '{SetupQuestion}'", () =>
     {
-        var before = CaptureSnapshot();
         foreach (var opt in Options)
-        {
-            var shouldSelect = ReferenceEquals(opt, selected);
-            if (opt.Model.IsSelected != shouldSelect)
-            {
-                opt.Model.IsSelected = shouldSelect;
-                opt.SyncFromModel();
-            }
-        }
-        var after = CaptureSnapshot();
-        NotifyAllStateChanged();
-        if (!_suppressEditRecording && before != after)
-        {
-            _onEditCommitted(this, before, after, $"Change '{SetupQuestion}'");
-        }
-    }
+            opt.Model.IsSelected = ReferenceEquals(opt, selected);
+        return true;
+    });
 
     public void Revert()
     {
         if (!IsModified) return;
-        var before = CaptureSnapshot();
-        _model.RevertToOriginal();
-        var after = CaptureSnapshot();
-        SyncFromModel();
-        if (!_suppressEditRecording && before != after)
+        Commit($"Revert '{SetupQuestion}'", () =>
         {
-            _onEditCommitted(this, before, after, $"Revert '{SetupQuestion}'");
-        }
+            _model.RevertToOriginal();
+            return true;
+        });
     }
 
-    public bool ResetToBiosDefault()
+    public bool ResetToBiosDefault() =>
+        Commit($"Reset '{SetupQuestion}' to BIOS Default", _model.TryResetToBiosDefault);
+
+    private bool Commit(string description, Func<bool> mutate)
     {
         var before = CaptureSnapshot();
-        if (!_model.TryResetToBiosDefault())
-            return false;
+        if (!mutate()) return false;
         var after = CaptureSnapshot();
         SyncFromModel();
-        if (!_suppressEditRecording && before != after)
-        {
-            _onEditCommitted(this, before, after, $"Reset '{SetupQuestion}' to BIOS Default");
-        }
+        if (before != after)
+            _onEditCommitted(this, before, after, description, false);
         return true;
     }
 
@@ -232,19 +194,16 @@ public sealed class QuestionItemViewModel : INotifyPropertyChanged
     {
         if (string.IsNullOrWhiteSpace(query)) return true;
 
-        var terms = query.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        foreach (var term in terms)
-        {
-            var matched = SetupQuestion.Contains(term, StringComparison.OrdinalIgnoreCase)
-                || Token.Contains(term, StringComparison.OrdinalIgnoreCase)
-                || Offset.Contains(term, StringComparison.OrdinalIgnoreCase)
-                || HelpString.Contains(term, StringComparison.OrdinalIgnoreCase)
-                || CurrentDisplayValue.Contains(term, StringComparison.OrdinalIgnoreCase)
-                || BiosDefault.Contains(term, StringComparison.OrdinalIgnoreCase)
-                || (HasMapString && MapString.Contains(term, StringComparison.OrdinalIgnoreCase))
-                || Options.Any(o => o.DisplayText.Contains(term, StringComparison.OrdinalIgnoreCase));
+        // Everything except the current value is fixed for the life of the document.
+        _searchIndex ??= string.Join('\n',
+            [SetupQuestion, Token, Offset, _model.HelpString, BiosDefault, MapString, .. Options.Select(o => o.DisplayText)]);
+        var current = CurrentDisplayValue;
 
-            if (!matched) return false;
+        foreach (var term in query.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (!_searchIndex.Contains(term, StringComparison.OrdinalIgnoreCase)
+                && !current.Contains(term, StringComparison.OrdinalIgnoreCase))
+                return false;
         }
 
         return true;

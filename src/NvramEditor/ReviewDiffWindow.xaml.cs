@@ -1,16 +1,13 @@
 using System.Collections.ObjectModel;
 using System.IO;
-using System.Runtime.InteropServices;
 using System.Text;
 using System.Windows;
-using System.Windows.Controls;
-using System.Windows.Interop;
 using NvramEditor.Core;
 using NvramEditor.ViewModels;
 
 namespace NvramEditor;
 
-public sealed class DiffRowItem
+public sealed record DiffRowItem
 {
     public required string StatusText { get; init; }
     public required string SetupQuestion { get; init; }
@@ -20,6 +17,7 @@ public sealed class DiffRowItem
     public required string RightValue { get; init; }
     public required string ActionLabel { get; init; }
     public required bool CanExecuteAction { get; init; }
+    public bool Failed { get; init; }
     public QuestionItemViewModel? SessionQuestion { get; init; }
     public NvramDiffEntry? CompareEntry { get; init; }
 }
@@ -27,24 +25,21 @@ public sealed class DiffRowItem
 public partial class ReviewDiffWindow : Window
 {
     private readonly MainViewModel _vm;
-    private readonly bool _isCompareMode;
-    private readonly string? _compareFileName;
-    private readonly Action? _exportProfileCallback;
+    private readonly string? _compareFileName; // null when reviewing the changes of this session
+    private readonly Action? _exportProfile;
     private readonly ObservableCollection<DiffRowItem> _rows = [];
 
-    public ReviewDiffWindow(MainViewModel vm, Action exportProfileCallback)
+    public ReviewDiffWindow(MainViewModel vm, Action exportProfile)
     {
         InitializeComponent();
         _vm = vm;
-        _isCompareMode = false;
-        _exportProfileCallback = exportProfileCallback;
+        _exportProfile = exportProfile;
 
-        Title = "Review Session Changes";
-        HeaderTitle.Text = "Review Session Changes";
+        Title = HeaderTitle.Text = "Review changes";
         StatusColumn.Visibility = Visibility.Collapsed;
-        LeftValueColumn.Header = "Original";
-        RightValueColumn.Header = "New Value";
-        ExportProfileBtn.Visibility = Visibility.Visible;
+        LeftValueColumn.Header = "Old value";
+        RightValueColumn.Header = "New value";
+        ApplyAllBtn.Visibility = Visibility.Collapsed;
 
         LoadSessionChanges();
         DiffGrid.ItemsSource = _rows;
@@ -54,14 +49,13 @@ public partial class ReviewDiffWindow : Window
     {
         InitializeComponent();
         _vm = vm;
-        _isCompareMode = true;
         _compareFileName = Path.GetFileName(otherFilePath);
 
-        Title = $"Compare with {_compareFileName}";
-        HeaderTitle.Text = $"Compare with {_compareFileName}";
-        LeftValueColumn.Header = "Current Value";
-        RightValueColumn.Header = _compareFileName;
-        ApplyAllBtn.Visibility = Visibility.Visible;
+        Title = HeaderTitle.Text = $"Compare with {_compareFileName}";
+        LeftValueColumn.Header = "This document";
+        RightValueColumn.Header = "Other file";
+        ExportProfileBtn.Visibility = Visibility.Collapsed;
+        FooterHint.Text = "Using a value changes the open document. The BIOS is not written.";
 
         foreach (var d in diffs)
         {
@@ -69,49 +63,39 @@ public partial class ReviewDiffWindow : Window
             {
                 StatusText = d.Status switch
                 {
-                    NvramDiffStatus.Changed => "Different",
-                    NvramDiffStatus.OnlyInCurrent => "Current only",
-                    NvramDiffStatus.OnlyInOther => "Other only",
-                    _ => ""
+                    NvramDiffStatus.OnlyInCurrent => "Only in this document",
+                    NvramDiffStatus.OnlyInOther => "Only in other file",
+                    _ => "Different"
                 },
                 SetupQuestion = d.SetupQuestion,
                 Token = d.Token,
                 Offset = d.Offset,
                 LeftValue = d.CurrentValue,
                 RightValue = d.OtherValue,
-                ActionLabel = "Use Other",
+                ActionLabel = "Use value",
                 CanExecuteAction = d.CanApplyFromOther,
                 CompareEntry = d
             });
         }
 
-        var applicableCount = _rows.Count(r => r.CanExecuteAction);
-        HeaderSubtitle.Text = $"{_rows.Count} difference(s) found ({applicableCount} can be applied to current document).";
-        FooterHint.Text = "Applying differences creates a single undoable action (Ctrl+Z).";
-        ApplyAllBtn.IsEnabled = applicableCount > 0;
+        UpdateCompareState(string.Empty);
         DiffGrid.ItemsSource = _rows;
     }
 
     protected override void OnSourceInitialized(EventArgs e)
     {
         base.OnSourceInitialized(e);
-        var hwnd = new WindowInteropHelper(this).Handle;
-        if (hwnd != IntPtr.Zero)
-        {
-            var dark = 1;
-            DwmSetWindowAttribute(hwnd, 20, ref dark, sizeof(int));
-        }
+        Ui.ApplyDarkTitleBar(this);
     }
 
     private void LoadSessionChanges()
     {
         _rows.Clear();
-        var modified = _vm.GetModifiedQuestions();
-        foreach (var q in modified)
+        foreach (var q in _vm.GetModifiedQuestions())
         {
             _rows.Add(new DiffRowItem
             {
-                StatusText = "Modified",
+                StatusText = "Changed",
                 SetupQuestion = q.SetupQuestion,
                 Token = q.Token,
                 Offset = q.Offset,
@@ -124,93 +108,94 @@ public partial class ReviewDiffWindow : Window
         }
 
         HeaderSubtitle.Text = _rows.Count == 0
-            ? "No unsaved modifications in this session."
-            : $"{_rows.Count} setting(s) modified in {_vm.FileNameDisplay}.";
-        FooterHint.Text = _rows.Count > 0
-            ? "Click Revert on any row to undo that setting's change."
-            : string.Empty;
+            ? "No unsaved changes."
+            : $"Unsaved changes in {_vm.FileNameDisplay}: {_rows.Count:N0}";
         ExportProfileBtn.IsEnabled = _rows.Count > 0;
+    }
+
+    private void UpdateCompareState(string prefix)
+    {
+        var usable = _rows.Count(r => r.CanExecuteAction);
+        HeaderSubtitle.Text = $"{prefix}Differences: {_rows.Count:N0}. Values you can use: {usable:N0}.";
+        ApplyAllBtn.IsEnabled = usable > 0;
     }
 
     private void RowAction_Click(object sender, RoutedEventArgs e)
     {
-        if (sender is not Button { DataContext: DiffRowItem row }) return;
+        if (sender is not FrameworkElement { DataContext: DiffRowItem row }) return;
 
-        if (!_isCompareMode && row.SessionQuestion is not null)
+        if (row.SessionQuestion is not null)
         {
             row.SessionQuestion.Revert();
             LoadSessionChanges();
-            return;
         }
-
-        if (_isCompareMode && row.CompareEntry is { CurrentQuestion: not null, OtherQuestion: not null } entry)
+        else
         {
-            _vm.ExecuteBatchModelMutation(
-                $"Apply '{entry.SetupQuestion}' from {_compareFileName}",
-                () => NvramComparer.TryApplyValueFrom(entry.CurrentQuestion, entry.OtherQuestion));
-            _rows.Remove(row);
-            var applicableCount = _rows.Count(r => r.CanExecuteAction);
-            HeaderSubtitle.Text = $"{_rows.Count} difference(s) remaining ({applicableCount} applicable).";
-            ApplyAllBtn.IsEnabled = applicableCount > 0;
+            UseOtherValues([row], $"Use '{row.SetupQuestion}' from {_compareFileName}");
         }
     }
 
     private void ApplyAll_Click(object sender, RoutedEventArgs e)
     {
-        var applicable = _rows.Where(r => r.CanExecuteAction && r.CompareEntry is not null).ToList();
-        if (applicable.Count == 0) return;
-
-        _vm.ExecuteBatchModelMutation(
-            $"Apply {applicable.Count} difference(s) from {_compareFileName}",
-            () =>
-            {
-                foreach (var row in applicable)
-                {
-                    var entry = row.CompareEntry!;
-                    if (entry.CurrentQuestion is not null && entry.OtherQuestion is not null)
-                    {
-                        NvramComparer.TryApplyValueFrom(entry.CurrentQuestion, entry.OtherQuestion);
-                    }
-                }
-            });
-
-        foreach (var row in applicable)
-            _rows.Remove(row);
-
-        HeaderSubtitle.Text = $"Applied {applicable.Count} difference(s). {_rows.Count} non-applicable difference(s) remaining.";
-        ApplyAllBtn.IsEnabled = false;
-        _vm.StatusMessage = $"Applied {applicable.Count} setting(s) from {_compareFileName}.";
+        var usable = _rows.Where(r => r.CanExecuteAction).ToList();
+        UseOtherValues(usable, $"Use {usable.Count:N0} value(s) from {_compareFileName}");
     }
 
-    private void ExportProfile_Click(object sender, RoutedEventArgs e)
+    /// <summary>One undo step. A row whose value could not be set stays in the list and says so.</summary>
+    private void UseOtherValues(IReadOnlyList<DiffRowItem> rows, string description)
     {
-        _exportProfileCallback?.Invoke();
+        var used = new HashSet<DiffRowItem>(ReferenceEqualityComparer.Instance);
+        _vm.ExecuteBatchModelMutation(description, () =>
+        {
+            foreach (var row in rows)
+            {
+                if (row.CompareEntry is { CurrentQuestion: { } target, OtherQuestion: { } source }
+                    && NvramComparer.TryApplyValueFrom(target, source))
+                    used.Add(row);
+            }
+        });
+
+        // By index: records compare by value, so Remove could hit another row with the same content.
+        for (var i = _rows.Count - 1; i >= 0; i--)
+        {
+            var row = _rows[i];
+            if (used.Contains(row))
+                _rows.RemoveAt(i);
+            else if (rows.Any(r => ReferenceEquals(r, row)))
+                _rows[i] = row with { StatusText = "Not used: this document has no such option", Failed = true, CanExecuteAction = false };
+        }
+
+        var failed = rows.Count - used.Count;
+        var summary = $"Values used: {used.Count:N0}. " + (failed > 0 ? $"Not possible: {failed:N0}. " : string.Empty);
+        UpdateCompareState(summary);
+        _vm.StatusMessage = $"{summary}Source: {_compareFileName}.";
     }
+
+    private void ExportProfile_Click(object sender, RoutedEventArgs e) => _exportProfile?.Invoke();
 
     private void CopySummary_Click(object sender, RoutedEventArgs e)
     {
-        if (!_isCompareMode)
+        if (_compareFileName is null)
         {
-            Clipboard.SetText(_vm.BuildDiffSummary());
-            _vm.StatusMessage = "Copied change summary to clipboard.";
+            Copy(_vm.BuildDiffSummary());
             return;
         }
 
         var sb = new StringBuilder();
-        sb.AppendLine($"OpenNVRAM Compare: {_vm.FileNameDisplay} vs {_compareFileName} ({_rows.Count} differences)");
+        sb.AppendLine($"{_vm.FileNameDisplay} compared with {_compareFileName}: {_rows.Count} differences");
         sb.AppendLine(new string('-', 60));
         foreach (var r in _rows)
         {
             sb.AppendLine($"[{r.StatusText}] {r.SetupQuestion} [Token={r.Token}, Offset={r.Offset}]");
-            sb.AppendLine($"  Current: {r.LeftValue}");
-            sb.AppendLine($"  Other:   {r.RightValue}");
+            sb.AppendLine($"  This document: {r.LeftValue}");
+            sb.AppendLine($"  Other file:    {r.RightValue}");
         }
-        Clipboard.SetText(sb.ToString());
-        _vm.StatusMessage = "Copied comparison summary to clipboard.";
+        Copy(sb.ToString());
     }
 
-    private void Close_Click(object sender, RoutedEventArgs e) => Close();
-
-    [DllImport("dwmapi.dll")]
-    private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+    private void Copy(string text)
+    {
+        Ui.Copy(_vm, text, "the summary");
+        FooterHint.Text = _vm.StatusMessage; // the main status bar is behind this window
+    }
 }

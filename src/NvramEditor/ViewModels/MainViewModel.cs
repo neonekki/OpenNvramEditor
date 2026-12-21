@@ -37,6 +37,11 @@ public sealed class MainViewModel : INotifyPropertyChanged
     private string? _scewinPath;
     private int _filteredCount;
 
+    // The typing burst in progress: its question, the value it started from, and its undo step.
+    private QuestionItemViewModel? _burstQuestion;
+    private QuestionStateSnapshot? _burstBefore;
+    private EditTransaction? _burstStep;
+
     private readonly HashSet<string> _pinnedKeys = new(StringComparer.OrdinalIgnoreCase);
     private readonly Stack<EditTransaction> _undoStack = new();
     private readonly Stack<EditTransaction> _redoStack = new();
@@ -78,11 +83,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
         {
             if (_isBusy == value) return;
             _isBusy = value;
-            OnPropertyChanged();
-            OnPropertyChanged(nameof(CanInteract));
-            OnPropertyChanged(nameof(CanEditDocument));
-            OnPropertyChanged(nameof(CanUndo));
-            OnPropertyChanged(nameof(CanRedo));
+            Notify(nameof(IsBusy), nameof(CanInteract), nameof(CanEditDocument), nameof(CanUndo), nameof(CanRedo));
         }
     }
 
@@ -93,11 +94,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
         {
             if (string.Equals(_scewinPath, value, StringComparison.Ordinal)) return;
             _scewinPath = value;
-            OnPropertyChanged();
-            OnPropertyChanged(nameof(ScewinStatusText));
-            OnPropertyChanged(nameof(ScewinTooltip));
-            OnPropertyChanged(nameof(IsScewinFound));
-            OnPropertyChanged(nameof(HasAmiDriver));
+            Notify(nameof(ScewinPath), nameof(ScewinStatusText), nameof(ScewinTooltip), nameof(IsScewinFound), nameof(HasAmiDriver));
         }
     }
 
@@ -131,10 +128,18 @@ public sealed class MainViewModel : INotifyPropertyChanged
 
     public int TotalCount => AllQuestions.Count;
     public int FilteredCount => _filteredCount;
-    public int ModifiedCount => AllQuestions.Count(q => q.IsModified);
-    public int NonDefaultCount => AllQuestions.Count(q => q.IsDifferentFromBiosDefault);
-    public int PinnedCount => AllQuestions.Count(q => q.IsPinned);
-    public int DuplicateCount => AllQuestions.Count(q => q.HasDuplicateName);
+    public int ModifiedCount { get; private set; }
+    public int NonDefaultCount { get; private set; }
+    public int PinnedCount { get; private set; }
+    public int DuplicateCount { get; private set; }
+    public int InvalidCount { get; private set; }
+    public bool HasInvalid => InvalidCount > 0;
+    public bool HasNoMatches => HasDocument && FilteredCount == 0;
+
+    public bool IsLiveExtract => _document?.FilePath is { Length: > 0 } path
+        && Path.GetFullPath(path).StartsWith(
+            Path.GetFullPath(ScewinRunner.ExtractsDir) + Path.DirectorySeparatorChar,
+            StringComparison.OrdinalIgnoreCase);
 
     public QuestionItemViewModel? SelectedQuestion
     {
@@ -142,9 +147,9 @@ public sealed class MainViewModel : INotifyPropertyChanged
         set
         {
             if (ReferenceEquals(_selectedQuestion, value)) return;
+            EndEditBurst();
             _selectedQuestion = value;
-            OnPropertyChanged();
-            OnPropertyChanged(nameof(HasSelectedQuestion));
+            Notify(nameof(SelectedQuestion), nameof(HasSelectedQuestion));
         }
     }
 
@@ -157,8 +162,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
         {
             if (string.Equals(_searchText, value, StringComparison.Ordinal)) return;
             _searchText = value;
-            OnPropertyChanged();
-            OnPropertyChanged(nameof(HasSearchText));
+            Notify(nameof(SearchText), nameof(HasSearchText));
             RefreshFilter();
         }
     }
@@ -188,7 +192,12 @@ public sealed class MainViewModel : INotifyPropertyChanged
 
     public void LoadFile(string path, string? preserveSelectionKey = null)
     {
+        // Parse and check before touching any state, so a failed load keeps the current document.
         var doc = ScewinParser.ParseFile(path);
+        if (doc.Questions.Count == 0)
+            throw new InvalidDataException($"{Path.GetFileName(path)} has no SCEWIN settings.");
+
+        EndEditBurst();
         _document = doc;
         _undoStack.Clear();
         _redoStack.Clear();
@@ -200,35 +209,16 @@ public sealed class MainViewModel : INotifyPropertyChanged
             AllQuestions.Add(new QuestionItemViewModel(q, doc, pinned, OnQuestionEditCommitted, OnQuestionPinToggled));
         }
 
-        if (!string.IsNullOrEmpty(preserveSelectionKey))
-        {
-            SelectedQuestion = AllQuestions.FirstOrDefault(q =>
-                                   string.Equals(q.UniqueKey, preserveSelectionKey, StringComparison.OrdinalIgnoreCase))
-                               ?? AllQuestions.FirstOrDefault();
-        }
-        else
-        {
-            SelectedQuestion = AllQuestions.FirstOrDefault();
-        }
+        SelectedQuestion = AllQuestions.FirstOrDefault(q =>
+                               string.Equals(q.UniqueKey, preserveSelectionKey, StringComparison.OrdinalIgnoreCase))
+                           ?? AllQuestions.FirstOrDefault();
 
+        UpdateCounts();
         RefreshFilter();
         RecordRecentFile(path);
-
-        OnPropertyChanged(nameof(HasDocument));
-        OnPropertyChanged(nameof(CanEditDocument));
-        OnPropertyChanged(nameof(FileNameDisplay));
-        OnPropertyChanged(nameof(FilePathDisplay));
-        OnPropertyChanged(nameof(HiiCrc32Display));
-        OnPropertyChanged(nameof(HasHiiCrc32));
-        OnPropertyChanged(nameof(FileFormatDisplay));
-        OnPropertyChanged(nameof(TotalCount));
-        OnPropertyChanged(nameof(DuplicateCount));
-        OnPropertyChanged(nameof(PinnedCount));
-        OnPropertyChanged(nameof(NonDefaultCount));
-        OnPropertyChanged(nameof(ModifiedCount));
-        OnPropertyChanged(nameof(HasModified));
-        OnPropertyChanged(nameof(CanUndo));
-        OnPropertyChanged(nameof(CanRedo));
+        NotifyDocumentChanged();
+        Notify(nameof(HasDocument), nameof(CanEditDocument), nameof(HiiCrc32Display), nameof(HasHiiCrc32),
+            nameof(TotalCount), nameof(CanUndo), nameof(CanRedo), nameof(HasNoMatches));
 
         StatusMessage = $"Loaded {TotalCount:N0} settings from {FileNameDisplay}.";
     }
@@ -236,110 +226,106 @@ public sealed class MainViewModel : INotifyPropertyChanged
     public void SaveTo(string path)
     {
         if (_document is null) return;
+        EndEditBurst();
         var savedCount = ModifiedCount;
-        var currentSelectedKey = SelectedQuestion?.UniqueKey;
+        var selected = SelectedQuestion;
+
         ScewinWriter.SaveFile(_document, path);
-        // Reload from saved file so Original values match saved state cleanly, preserving selected item
-        LoadFile(path, preserveSelectionKey: currentSelectedKey);
+        _document.AcceptChanges();
+        _document.FilePath = path;
+
+        foreach (var q in AllQuestions) q.SyncFromModel();
+        UpdateCounts();
+        RefreshFilter();
+        SelectedQuestion = selected;
+        RecordRecentFile(path);
+        NotifyDocumentChanged();
+
         StatusMessage = $"Saved {savedCount} change(s) to {FileNameDisplay}.";
     }
+
+    private void NotifyDocumentChanged() =>
+        Notify(nameof(FileNameDisplay), nameof(FilePathDisplay), nameof(FileFormatDisplay), nameof(IsLiveExtract));
 
     public string? GetCurrentFilePath() => _document?.FilePath;
 
     public IReadOnlyList<QuestionItemViewModel> GetModifiedQuestions() =>
         AllQuestions.Where(q => q.IsModified).ToList();
 
+    public IReadOnlyList<QuestionItemViewModel> GetInvalidQuestions() =>
+        AllQuestions.Where(q => !q.Model.IsValid).ToList();
+
     public void RevertAll()
     {
-        var modified = AllQuestions.Where(q => q.IsModified).ToList();
+        if (IsBusy) return;
+        var modified = GetModifiedQuestions();
         if (modified.Count == 0) return;
 
-        var changes = new List<QuestionEditChange>(modified.Count);
-        foreach (var q in modified)
+        ExecuteBatchModelMutation($"Revert {modified.Count} setting(s)", () =>
         {
-            var before = q.CaptureSnapshot();
-            q.Model.RevertToOriginal();
-            q.SyncFromModel();
-            var after = q.CaptureSnapshot();
-            if (before != after)
-                changes.Add(new QuestionEditChange(q, before, after));
-        }
-
-        if (changes.Count > 0)
-        {
-            PushTransaction(new EditTransaction($"Revert {changes.Count} setting(s)", changes));
-        }
-
-        NotifyCountsChanged();
-        RefreshFilter();
-        StatusMessage = $"Reverted {changes.Count} unsaved change(s).";
+            foreach (var q in modified) q.Model.RevertToOriginal();
+        });
+        StatusMessage = $"Reverted {modified.Count} unsaved change(s).";
     }
 
-    public void Undo()
+    public void Undo() => Step(_undoStack, _redoStack, change => change.Before, "Undid");
+
+    public void Redo() => Step(_redoStack, _undoStack, change => change.After, "Redid");
+
+    private void Step(
+        Stack<EditTransaction> from,
+        Stack<EditTransaction> to,
+        Func<QuestionEditChange, QuestionStateSnapshot> target,
+        string verb)
     {
-        if (_undoStack.Count == 0) return;
-        var tx = _undoStack.Pop();
+        if (IsBusy) return;
+        EndEditBurst();
+        if (!from.TryPop(out var tx)) return;
+
         foreach (var change in tx.Changes)
-        {
-            change.Question.ApplySnapshotSilently(change.Before);
-        }
-        _redoStack.Push(tx);
+            change.Question.ApplySnapshotSilently(target(change));
+        to.Push(tx);
 
-        NotifyCountsChanged();
-        OnPropertyChanged(nameof(CanUndo));
-        OnPropertyChanged(nameof(CanRedo));
-        if (FilterMode is QuestionFilterMode.Modified or QuestionFilterMode.NonDefault)
-            RefreshFilter();
+        AfterEdit();
+        Notify(nameof(CanUndo), nameof(CanRedo));
+        if (tx.Changes is [var only] && QuestionsView.Contains(only.Question))
+            SelectedQuestion = only.Question;
 
-        StatusMessage = $"Undid: {tx.Description}";
+        StatusMessage = $"{verb}: {tx.Description}";
     }
 
-    public void Redo()
+    public void EndEditBurst()
     {
-        if (_redoStack.Count == 0) return;
-        var tx = _redoStack.Pop();
-        foreach (var change in tx.Changes)
-        {
-            change.Question.ApplySnapshotSilently(change.After);
-        }
-        _undoStack.Push(tx);
-
-        NotifyCountsChanged();
-        OnPropertyChanged(nameof(CanUndo));
-        OnPropertyChanged(nameof(CanRedo));
-        if (FilterMode is QuestionFilterMode.Modified or QuestionFilterMode.NonDefault)
-            RefreshFilter();
-
-        StatusMessage = $"Redid: {tx.Description}";
+        _burstQuestion = null;
+        _burstBefore = null;
+        _burstStep = null;
     }
 
     public void ExecuteBatchModelMutation(string description, Action mutation)
     {
-        var beforeSnapshots = AllQuestions.ToDictionary(q => q, q => q.CaptureSnapshot());
+        EndEditBurst();
+        var before = AllQuestions.Select(q => q.CaptureSnapshot()).ToList();
         mutation();
 
         var changes = new List<QuestionEditChange>();
-        foreach (var q in AllQuestions)
+        for (var i = 0; i < AllQuestions.Count; i++)
         {
+            var q = AllQuestions[i];
             var after = q.CaptureSnapshot();
-            if (beforeSnapshots[q] != after)
-            {
-                q.SyncFromModel();
-                changes.Add(new QuestionEditChange(q, beforeSnapshots[q], after));
-            }
+            if (before[i] == after) continue;
+            q.SyncFromModel();
+            changes.Add(new QuestionEditChange(q, before[i], after));
         }
 
-        if (changes.Count > 0)
-        {
-            PushTransaction(new EditTransaction(description, changes));
-            NotifyCountsChanged();
-            RefreshFilter();
-        }
+        if (changes.Count == 0) return;
+        PushTransaction(new EditTransaction(description, changes));
+        UpdateCounts();
+        RefreshFilter();
     }
 
     public string BuildDiffSummary()
     {
-        var modified = AllQuestions.Where(q => q.IsModified).ToList();
+        var modified = GetModifiedQuestions();
         if (modified.Count == 0)
             return "No modified settings.";
 
@@ -364,17 +350,44 @@ public sealed class MainViewModel : INotifyPropertyChanged
         var count = 0;
         foreach (var _ in QuestionsView) count++;
         _filteredCount = count;
-        OnPropertyChanged(nameof(FilteredCount));
+        Notify(nameof(FilteredCount), nameof(HasNoMatches));
     }
 
     private void OnQuestionEditCommitted(
         QuestionItemViewModel question,
         QuestionStateSnapshot before,
         QuestionStateSnapshot after,
-        string description)
+        string description,
+        bool typing)
     {
-        PushTransaction(new EditTransaction(description, [new QuestionEditChange(question, before, after)]));
-        NotifyCountsChanged();
+        if (!typing)
+        {
+            EndEditBurst();
+        }
+        else if (ReferenceEquals(_burstQuestion, question))
+        {
+            // Replace the burst's step, keeping the value the burst started from.
+            before = _burstBefore!;
+            if (_burstStep is not null) _undoStack.Pop();
+        }
+        else
+        {
+            EndEditBurst();
+            _burstQuestion = question;
+            _burstBefore = before;
+        }
+
+        var step = before == after ? null : new EditTransaction(description, [new QuestionEditChange(question, before, after)]);
+        if (typing) _burstStep = step;
+        if (step is not null) PushTransaction(step);
+        else Notify(nameof(CanUndo));
+
+        AfterEdit();
+    }
+
+    private void AfterEdit()
+    {
+        UpdateCounts();
         if (FilterMode is QuestionFilterMode.Modified or QuestionFilterMode.NonDefault)
             RefreshFilter();
     }
@@ -387,7 +400,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
             _pinnedKeys.Remove(question.UniqueKey);
 
         ScewinRunner.SavePinnedKeys(_pinnedKeys);
-        OnPropertyChanged(nameof(PinnedCount));
+        UpdateCounts();
         if (FilterMode == QuestionFilterMode.Pinned)
             RefreshFilter();
     }
@@ -396,15 +409,25 @@ public sealed class MainViewModel : INotifyPropertyChanged
     {
         _undoStack.Push(tx);
         _redoStack.Clear();
-        OnPropertyChanged(nameof(CanUndo));
-        OnPropertyChanged(nameof(CanRedo));
+        Notify(nameof(CanUndo), nameof(CanRedo));
     }
 
-    private void NotifyCountsChanged()
+    private void UpdateCounts()
     {
-        OnPropertyChanged(nameof(ModifiedCount));
-        OnPropertyChanged(nameof(HasModified));
-        OnPropertyChanged(nameof(NonDefaultCount));
+        int modified = 0, nonDefault = 0, pinned = 0, duplicate = 0, invalid = 0;
+        foreach (var q in AllQuestions)
+        {
+            if (q.IsModified) modified++;
+            if (q.IsDifferentFromBiosDefault) nonDefault++;
+            if (q.IsPinned) pinned++;
+            if (q.HasDuplicateName) duplicate++;
+            if (!q.Model.IsValid) invalid++;
+        }
+
+        (ModifiedCount, NonDefaultCount, PinnedCount, DuplicateCount, InvalidCount) =
+            (modified, nonDefault, pinned, duplicate, invalid);
+        Notify(nameof(ModifiedCount), nameof(HasModified), nameof(NonDefaultCount), nameof(PinnedCount),
+            nameof(DuplicateCount), nameof(InvalidCount), nameof(HasInvalid));
     }
 
     private void RecordRecentFile(string path)
@@ -441,4 +464,9 @@ public sealed class MainViewModel : INotifyPropertyChanged
     public event PropertyChangedEventHandler? PropertyChanged;
     private void OnPropertyChanged([CallerMemberName] string? name = null) =>
         PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
+
+    private void Notify(params ReadOnlySpan<string> names)
+    {
+        foreach (var name in names) OnPropertyChanged(name);
+    }
 }

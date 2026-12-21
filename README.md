@@ -3,26 +3,31 @@
 A free, open-source, lightweight native Windows WPF editor for AMI **SCEWIN** (`SCEWIN_64.exe`) BIOS NVRAM configuration files.
 
 ## Features
-- **Direct BIOS Integration**:
-  - **Read from BIOS**: Extracts your live BIOS settings directly into the editor (automatically requests Administrator permission via UAC).
-  - **Apply to BIOS**: Saves an automatic backup copy first, then writes your edited settings back to the BIOS.
-  - Auto-detects `SCEWIN_64.exe` / `SCEWIN.exe` placed next to `OpenNvramEditor.exe` (or inside a `scewin\` subfolder), or lets you browse for it once via the status bar.
-- **Lossless Round-Trip Editing**: Preserves original headers (`HIICrc32`, comments), line endings (`CRLF`/`LF`), tabs, `Token`, `Offset`, `Width`, and inline comments (`// Do NOT change this line`, `// Move "*" to the desired Option`) byte-for-byte on untouched lines.
-- **Fast Filtering & Search**: Filter by `Modified`, `Options`, `Values`, or `Duplicate Names` (distinguished by `Token` and `Offset`), and search across setting names, `Token`, `Offset`, `Description`, and option labels (`Ctrl+F`).
-- **Live Raw Block Preview**: Inspect and copy the exact SCEWIN block that will be written before saving or applying.
-- **Modern Pure-Black UI**: Custom flush titlebar, `#000000` translucent surfaces with Windows DWM Acrylic blur, and smooth animations.
+- **Read from BIOS**: exports your live settings with SCEWIN and opens them. Windows asks for administrator permission once.
+- **Apply to BIOS**: shows every change first. It then backs up the live BIOS, checks that the file belongs to this BIOS (`HIICrc32`), and imports. If the backup or the check fails, nothing is written. Your own file is never changed by an apply.
+- **Backups**: open an earlier backup from the left rail, review it, and apply it to go back.
+- **Lossless editing**: untouched lines keep their exact bytes, including mixed line endings, tabs, comments and legacy encodings.
+- **Validation**: values that are too large for their width or not a number are marked, and block an apply.
+- **Search and filters**: All, Modified, Non-default, Pinned, Options, Values and Duplicate names. Search covers names, tokens, offsets, descriptions and option labels.
+- **Undo and redo** that survive a save, a review window for all changes, and comparison with another file.
+- **Tweak profiles** (`.json`): export your changes and apply them to another dump. Entries that do not match clearly are skipped and listed.
+
+## Warning
+A wrong BIOS setting can stop a PC from starting. Know how to clear CMOS or reflash your board before you apply changes.
 
 ## Usage
-1. Place `SCEWIN_64.exe` (and `amifldrv64.sys`) next to `OpenNvramEditor.exe` or in a `scewin\` subfolder — or click the status bar button in the bottom-right to locate it.
-2. Click **Read from BIOS** (or **Open File** / drag-and-drop an existing `nvram.txt`).
-3. Edit the desired settings.
-4. Click **Apply to BIOS** (or **Save File** to export `nvram.txt` without flashing immediately).
+1. Put `SCEWIN_64.exe` and `amifldrv64.sys` next to `OpenNvramEditor.exe` or in a `scewin\` subfolder, or locate the exe in the app. SCEWIN is not included.
+2. Click **Read from BIOS**, or open or drop an existing `nvram.txt`.
+3. Edit the settings and check them with **Review changes** (`Ctrl+D`).
+4. Click **Apply to BIOS**, then restart the PC. **Save** only writes the file.
+
+The app needs the .NET 11 Desktop Runtime. Settings, backups and logs are in `%LOCALAPPDATA%\OpenNvramEditor`.
 
 ## Building from Source
-Requires the .NET SDK on Windows:
+Requires the .NET 11 SDK on Windows:
 ```powershell
-dotnet run --project tests/NvramEditor.Tests/NvramEditor.Tests.csproj
 .\publish-single-exe.ps1
+dotnet run --project tests/NvramEditor.Tests/NvramEditor.Tests.csproj
 ```
 
 ## License

@@ -1,4 +1,5 @@
 using System.IO;
+using System.Text;
 using System.Text.RegularExpressions;
 
 namespace NvramEditor.Core;
@@ -11,125 +12,121 @@ public static partial class ScewinWriter
     [GeneratedRegex(@"^(?<lead>\s*)(?<marker>[*=]?)(?<rest>.*)$")]
     private static partial Regex ContinuationOptionLineRegex();
 
-    [GeneratedRegex(@"^(?<prefix>Value\s*=\s*)(?<val>.*?)(?<comment>\s+//.*|\t//.*)?$", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"^(?<prefix>Value\s*=\s*)(?<rest>.*)$", RegexOptions.IgnoreCase)]
     private static partial Regex ValueLineRegex();
 
     public static string Serialize(NvramDocument doc)
     {
         var lines = doc.RawLines.ToArray();
-
         foreach (var q in doc.Questions)
-        {
-            if (!q.IsModified)
-                continue;
+            ApplyQuestionToLines(doc, q, lines, 0);
 
-            ApplyQuestionToLines(q, lines);
-        }
-
-        var joined = string.Join(doc.LineEnding, lines);
-        return doc.HasTrailingNewline ? joined + doc.LineEnding : joined;
+        var output = new StringBuilder();
+        for (var i = 0; i < lines.Length; i++)
+            output.Append(lines[i]).Append(doc.LineEndings[i]);
+        return output.ToString();
     }
 
     public static string FormatQuestionPreview(NvramDocument doc, NvramQuestion q)
     {
-        var start = Math.Max(0, q.StartLineIndex);
-        var end = Math.Min(doc.RawLines.Count - 1, q.EndLineIndex);
-        if (end < start)
-            return string.Empty;
-
-        var slice = new string[end - start + 1];
-        for (var i = start; i <= end; i++)
-        {
-            slice[i - start] = doc.RawLines[i];
-        }
-
-        if (q.IsModified)
-        {
-            if (q.Kind == NvramQuestionKind.Options)
-            {
-                foreach (var opt in q.Options)
-                {
-                    var localIdx = opt.LineIndex - start;
-                    if (localIdx >= 0 && localIdx < slice.Length)
-                    {
-                        slice[localIdx] = UpdateOptionLine(slice[localIdx], opt);
-                    }
-                }
-            }
-            else if (q.Kind == NvramQuestionKind.NumericOrValue && q.ValueLineIndex is int valIdx)
-            {
-                var localIdx = valIdx - start;
-                if (localIdx >= 0 && localIdx < slice.Length)
-                {
-                    slice[localIdx] = UpdateValueLine(slice[localIdx], q.CurrentValue);
-                }
-            }
-        }
-
-        return string.Join(Environment.NewLine, slice);
+        var lines = doc.RawLines.GetRange(q.StartLineIndex, q.EndLineIndex - q.StartLineIndex + 1);
+        ApplyQuestionToLines(doc, q, lines, q.StartLineIndex);
+        return string.Join(Environment.NewLine, lines);
     }
 
+    /// <summary>Writes to a temp file in the same folder and then swaps it in, so a crash never truncates the target.</summary>
     public static void SaveFile(NvramDocument doc, string filePath)
     {
-        var output = Serialize(doc);
-        File.WriteAllText(filePath, output, doc.FileEncoding);
+        foreach (var q in doc.Questions)
+        {
+            if (q.Kind == NvramQuestionKind.NumericOrValue && q.IsModified && q.FindUnsafeText(q.CurrentValue) is string problem)
+                throw new InvalidDataException($"'{q.SetupQuestion}' cannot be saved. {problem}");
+        }
+
+        var bytes = ToStrict(doc.FileEncoding).GetBytes(Serialize(doc));
+
+        var target = Path.GetFullPath(filePath);
+        // Replacing a symbolic link would leave the real file unchanged.
+        if (File.Exists(target))
+            target = File.ResolveLinkTarget(target, returnFinalTarget: true)?.FullName ?? target;
+        var temp = $"{target}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write))
+            {
+                stream.Write(doc.FileEncoding.GetPreamble());
+                stream.Write(bytes);
+                stream.Flush(flushToDisk: true);
+            }
+
+            if (File.Exists(target))
+                File.Replace(temp, target, destinationBackupFileName: null, ignoreMetadataErrors: true);
+            else
+                File.Move(temp, target);
+        }
+        catch
+        {
+            // Keep the original error when the cleanup fails too.
+            try { File.Delete(temp); } catch { }
+            throw;
+        }
     }
 
-    private static void ApplyQuestionToLines(NvramQuestion q, string[] lines)
+    /// <summary>Same encoding, but it throws instead of writing '?' for characters it cannot store.</summary>
+    internal static Encoding ToStrict(Encoding encoding)
     {
+        var strict = (Encoding)encoding.Clone();
+        strict.EncoderFallback = EncoderFallback.ExceptionFallback;
+        return strict;
+    }
+
+    /// <summary>Updates only the changed lines. <paramref name="lines"/> starts at line <paramref name="firstLine"/> of the document.</summary>
+    internal static void ApplyQuestionToLines(NvramDocument doc, NvramQuestion q, IList<string> lines, int firstLine)
+    {
+        if (!q.IsModified)
+            return;
+
         if (q.Kind == NvramQuestionKind.Options)
         {
-            foreach (var opt in q.Options)
-            {
-                if (opt.LineIndex < 0 || opt.LineIndex >= lines.Length)
-                    continue;
-
-                lines[opt.LineIndex] = UpdateOptionLine(lines[opt.LineIndex], opt);
-            }
+            var unselectedMarker = FindUnselectedMarker(doc, q);
+            foreach (var opt in q.Options.Where(o => o.IsSelected != o.OriginalIsSelected))
+                lines[opt.LineIndex - firstLine] = UpdateOptionLine(lines[opt.LineIndex - firstLine], opt, unselectedMarker);
         }
-        else if (q.Kind == NvramQuestionKind.NumericOrValue && q.ValueLineIndex is int valIdx)
+        else if (q.ValueLineIndex is int valueLine)
         {
-            if (valIdx >= 0 && valIdx < lines.Length)
-            {
-                lines[valIdx] = UpdateValueLine(lines[valIdx], q.CurrentValue);
-            }
+            lines[valueLine - firstLine] = UpdateValueLine(lines[valueLine - firstLine], q.CurrentValue);
         }
     }
 
-    private static string UpdateOptionLine(string line, NvramOption opt)
+    // Dumps write unselected options as "[01]" or "=[01]". Copy what this question uses, else what the file uses.
+    private static string FindUnselectedMarker(NvramDocument doc, NvramQuestion q)
+    {
+        var sample = q.Options.Concat(doc.Questions.SelectMany(x => x.Options))
+            .FirstOrDefault(o => !o.IsFirstLine && !o.OriginalIsSelected);
+        return sample is null
+            ? string.Empty
+            : ContinuationOptionLineRegex().Match(doc.RawLines[sample.LineIndex]).Groups["marker"].Value;
+    }
+
+    private static string UpdateOptionLine(string line, NvramOption opt, string unselectedMarker)
     {
         if (opt.IsFirstLine)
         {
-            var match = FirstOptionLineRegex().Match(line);
-            if (!match.Success)
-                return line;
-
-            var prefix = match.Groups["prefix"].Value;
-            var rest = match.Groups["rest"].Value;
-            var marker = opt.IsSelected ? "*" : string.Empty;
-            return $"{prefix}{marker}{rest}";
+            var first = FirstOptionLineRegex().Match(line);
+            return $"{first.Groups["prefix"].Value}{(opt.IsSelected ? "*" : "")}{first.Groups["rest"].Value}";
         }
-        else
-        {
-            var match = ContinuationOptionLineRegex().Match(line);
-            if (!match.Success)
-                return line;
 
-            var lead = match.Groups["lead"].Value;
-            var rest = match.Groups["rest"].Value;
-            var marker = opt.IsSelected ? "*" : "=";
-            return $"{lead}{marker}{rest}";
-        }
+        var match = ContinuationOptionLineRegex().Match(line);
+        return $"{match.Groups["lead"].Value}{(opt.IsSelected ? "*" : unselectedMarker)}{match.Groups["rest"].Value}";
     }
 
     private static string UpdateValueLine(string line, string newValue)
     {
         var match = ValueLineRegex().Match(line);
-        if (!match.Success)
-            return line;
-
-        var prefix = match.Groups["prefix"].Value;
-        var comment = match.Groups["comment"].Value;
-        return $"{prefix}{newValue}{comment}";
+        var tail = ScewinParser.TrailingCommentRegex().Match(match.Groups["rest"].Value).Groups["tail"].Value;
+        // Without a space the parser would read the comment as part of the value.
+        if (tail.StartsWith("//", StringComparison.Ordinal))
+            tail = "\t" + tail;
+        return $"{match.Groups["prefix"].Value}{newValue}{tail}";
     }
 }

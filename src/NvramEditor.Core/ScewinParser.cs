@@ -25,8 +25,9 @@ public static partial class ScewinParser
     [GeneratedRegex(@"^(?<lead>\s*)(?<marker>[*=]?)(?<space>\s*)\[(?<code>[0-9A-Fa-f]+)\](?<label>.*?)(?<comment>\s*//.*)?$")]
     private static partial Regex OptionLineRegex();
 
-    [GeneratedRegex(@"^(?<val>.*?)(?<comment>\s+//.*|\t//.*)?$")]
-    private static partial Regex TrailingCommentRegex();
+    // The writer uses this too, so both always agree on where a value ends.
+    [GeneratedRegex(@"^(?<val>.*?)(?<tail>\s*(?:(?<=^|[\s>])//.*)?)$")]
+    internal static partial Regex TrailingCommentRegex();
 
     [GeneratedRegex(@"^HIICrc32\s*=\s*(?<crc>\S+)", RegexOptions.IgnoreCase)]
     private static partial Regex HiiCrcRegex();
@@ -42,37 +43,22 @@ public static partial class ScewinParser
 
     private static (Encoding Encoding, string DisplayName, string Text) DecodeBytesLosslessly(byte[] bytes)
     {
-        // UTF-8 BOM
-        if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
+        (Encoding Encoding, string DisplayName) format = bytes switch
         {
-            var enc = new UTF8Encoding(encoderShouldEmitUTF8Identifier: true);
-            return (enc, "UTF-8 BOM", enc.GetString(bytes, 3, bytes.Length - 3));
-        }
+            [0xEF, 0xBB, 0xBF, ..] => (new UTF8Encoding(true, throwOnInvalidBytes: true), "UTF-8 BOM"),
+            [0xFF, 0xFE, ..] => (new UnicodeEncoding(false, true, throwOnInvalidBytes: true), "UTF-16 LE"),
+            [0xFE, 0xFF, ..] => (new UnicodeEncoding(true, true, throwOnInvalidBytes: true), "UTF-16 BE"),
+            _ => (new UTF8Encoding(false, throwOnInvalidBytes: true), "UTF-8")
+        };
 
-        // UTF-16 LE BOM
-        if (bytes.Length >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE)
-        {
-            var enc = new UnicodeEncoding(bigEndian: false, byteOrderMark: true);
-            return (enc, "UTF-16 LE", enc.GetString(bytes, 2, bytes.Length - 2));
-        }
-
-        // UTF-16 BE BOM
-        if (bytes.Length >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF)
-        {
-            var enc = new UnicodeEncoding(bigEndian: true, byteOrderMark: true);
-            return (enc, "UTF-16 BE", enc.GetString(bytes, 2, bytes.Length - 2));
-        }
-
-        // Try strict UTF-8 without BOM
         try
         {
-            var strictUtf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
-            var text = strictUtf8.GetString(bytes);
-            return (new UTF8Encoding(encoderShouldEmitUTF8Identifier: false), "UTF-8", text);
+            var bomLength = format.Encoding.GetPreamble().Length;
+            return (format.Encoding, format.DisplayName, format.Encoding.GetString(bytes, bomLength, bytes.Length - bomLength));
         }
         catch (DecoderFallbackException)
         {
-            // Fall back to Latin1 for lossless 1:1 byte preservation on legacy ANSI SCEWIN dumps
+            // Latin1 maps every byte to one character, so damaged or legacy ANSI files survive unchanged.
             return (Encoding.Latin1, "ANSI/Latin1", Encoding.Latin1.GetString(bytes));
         }
     }
@@ -82,12 +68,6 @@ public static partial class ScewinParser
         var lineEnding = content.Contains("\r\n", StringComparison.Ordinal) ? "\r\n" : "\n";
         var hasTrailingNewline = content.EndsWith('\n');
 
-        var lines = content.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n');
-        // If content ended with newline, Split('\n') leaves a trailing empty element
-        var lineList = (hasTrailingNewline && lines.Length > 0 && lines[^1].Length == 0)
-            ? lines[..^1]
-            : lines;
-
         var doc = new NvramDocument
         {
             LineEnding = lineEnding,
@@ -95,13 +75,28 @@ public static partial class ScewinParser
             FileEncoding = encoding ?? new UTF8Encoding(encoderShouldEmitUTF8Identifier: false),
             EncodingDisplayName = encodingName ?? "UTF-8"
         };
-        doc.RawLines.AddRange(lineList);
+
+        var lineList = doc.RawLines;
+        for (var start = 0; start < content.Length;)
+        {
+            var newline = content.IndexOf('\n', start);
+            var end = newline < 0 ? content.Length : newline;
+            var ending = newline < 0 ? "" : "\n";
+            if (newline > start && content[newline - 1] == '\r')
+            {
+                end--;
+                ending = "\r\n";
+            }
+            lineList.Add(content[start..end]);
+            doc.LineEndings.Add(ending);
+            start = newline < 0 ? content.Length : newline + 1;
+        }
 
         var headerLines = new List<string>();
         NvramQuestion? current = null;
         string? activeMultiLineField = null;
 
-        for (var i = 0; i < lineList.Length; i++)
+        for (var i = 0; i < lineList.Count; i++)
         {
             var line = lineList[i];
             var trimmed = line.Trim();
@@ -153,6 +148,7 @@ public static partial class ScewinParser
                         Index = doc.Questions.Count,
                         StartLineIndex = i,
                         EndLineIndex = i,
+                        FileEncoding = doc.FileEncoding,
                         SetupQuestion = StripTrailingComment(rest).Trim()
                     };
                     activeMultiLineField = null;
@@ -172,6 +168,10 @@ public static partial class ScewinParser
                         activeMultiLineField = "Help String";
                         break;
                     case "Token":
+                        // SCEWIN writes Token before Value and Options, so earlier ones are help text.
+                        current.Options.Clear();
+                        current.ValueLineIndex = null;
+                        current.OriginalValue = current.CurrentValue = string.Empty;
                         current.Token = StripTrailingComment(rest).Trim();
                         break;
                     case "Offset":

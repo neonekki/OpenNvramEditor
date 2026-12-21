@@ -1,11 +1,16 @@
+using System.ComponentModel;
 using System.Diagnostics;
-using System.IO;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 
 namespace NvramEditor.Core;
 
 public sealed record ScewinRunResult(bool Success, int ExitCode, string OutputLog, string? OutputFilePath);
+
+public enum BiosApplyStatus { Applied, BackupFailed, CrcMismatch, ImportFailed, Cancelled, NotStarted }
+
+public sealed record BiosApplyResult(BiosApplyStatus Status, int ExitCode, string OutputLog, string? BackupPath, bool HasWarnings);
 
 public sealed class AppSettings
 {
@@ -21,29 +26,30 @@ public static class ScewinRunner
         WriteIndented = true
     };
 
-    private static string AppDataDir =>
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "OpenNvramEditor");
+    public static string DataDir { get; set; } =
+        Environment.GetEnvironmentVariable("OPENNVRAM_DATA_DIR") is { Length: > 0 } dir
+            ? Path.GetFullPath(dir)
+            : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "OpenNvramEditor");
 
-    private static string SettingsPath => Path.Combine(AppDataDir, "settings.json");
+    private static string SettingsPath => Path.Combine(DataDir, "settings.json");
 
-    public static string BackupsDir => Path.Combine(AppDataDir, "backups");
-    public static string ExtractsDir => Path.Combine(AppDataDir, "extracts");
+    public static string BackupsDir => Path.Combine(DataDir, "backups");
+    public static string ExtractsDir => Path.Combine(DataDir, "extracts");
 
     public static string? FindScewinExecutable()
     {
         var saved = LoadSettings().ScewinPath;
-        if (!string.IsNullOrWhiteSpace(saved) && File.Exists(saved))
+        if (Path.IsPathFullyQualified(saved ?? string.Empty) && File.Exists(saved))
             return saved;
 
+        // Never the current directory: SCEWIN runs as admin, and an exe next to an opened file could be planted.
         var baseDir = AppContext.BaseDirectory;
         string[] candidates =
         [
             Path.Combine(baseDir, "SCEWIN_64.exe"),
             Path.Combine(baseDir, "SCEWIN.exe"),
             Path.Combine(baseDir, "scewin", "SCEWIN_64.exe"),
-            Path.Combine(baseDir, "scewin", "SCEWIN.exe"),
-            Path.Combine(Environment.CurrentDirectory, "SCEWIN_64.exe"),
-            Path.Combine(Environment.CurrentDirectory, "SCEWIN.exe")
+            Path.Combine(baseDir, "scewin", "SCEWIN.exe")
         ];
 
         return candidates.FirstOrDefault(File.Exists);
@@ -91,9 +97,11 @@ public static class ScewinRunner
     {
         try
         {
-            Directory.CreateDirectory(AppDataDir);
+            Directory.CreateDirectory(DataDir);
             var json = JsonSerializer.Serialize(settings, JsonOptions);
-            File.WriteAllText(SettingsPath, json, Encoding.UTF8);
+            var tempPath = SettingsPath + ".tmp";
+            File.WriteAllText(tempPath, json, Encoding.UTF8);
+            File.Move(tempPath, SettingsPath, overwrite: true);
         }
         catch
         {
@@ -105,37 +113,24 @@ public static class ScewinRunner
     {
         try
         {
-            if (File.Exists(SettingsPath))
-            {
-                var json = File.ReadAllText(SettingsPath, Encoding.UTF8);
-                var loaded = JsonSerializer.Deserialize<AppSettings>(json);
-                if (loaded is not null)
-                {
-                    loaded.RecentFiles ??= [];
-                    loaded.PinnedKeys ??= [];
-                    return loaded;
-                }
-            }
+            if (!File.Exists(SettingsPath))
+                return new AppSettings();
+
+            var loaded = JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(SettingsPath, Encoding.UTF8))
+                ?? throw new JsonException("Settings file is empty.");
+            loaded.RecentFiles ??= [];
+            loaded.PinnedKeys ??= [];
+            return loaded;
+        }
+        catch (JsonException)
+        {
+            try { File.Move(SettingsPath, SettingsPath + ".bad", overwrite: true); } catch { }
         }
         catch
         {
-            // Ignore malformed settings file and return defaults
+            // Unreadable right now, for example locked: use defaults and leave the file alone
         }
         return new AppSettings();
-    }
-
-    public static string CreateBackup(string sourceNvramPath)
-    {
-        Directory.CreateDirectory(BackupsDir);
-        var stamp = DateTime.Now.ToString("yyyyMMdd_HHmmss");
-        var backupPath = Path.Combine(BackupsDir, $"nvram_backup_{stamp}.txt");
-        var suffix = 1;
-        while (File.Exists(backupPath))
-        {
-            backupPath = Path.Combine(BackupsDir, $"nvram_backup_{stamp}_{suffix++}.txt");
-        }
-        File.Copy(sourceNvramPath, backupPath, overwrite: false);
-        return backupPath;
     }
 
     public static IReadOnlyList<string> ListBackups()
@@ -148,89 +143,125 @@ public static class ScewinRunner
             .ToList();
     }
 
-    public static Task<ScewinRunResult> ExportFromBiosAsync(string scewinExePath, string targetNvramPath)
+    public static async Task<ScewinRunResult> ExportFromBiosAsync(string scewinExe, string targetPath)
     {
-        Directory.CreateDirectory(Path.GetDirectoryName(targetNvramPath)!);
-        var args = $"/o /s \"{targetNvramPath}\"";
-        return RunElevatedAsync(scewinExePath, args, targetNvramPath);
-    }
-
-    public static Task<ScewinRunResult> ImportToBiosAsync(string scewinExePath, string nvramPath)
-    {
-        var args = $"/i /s \"{nvramPath}\"";
-        return RunElevatedAsync(scewinExePath, args, nvramPath);
-    }
-
-    public static string BuildWrapperScript(string scewinExePath, string scewinArgs, string logPath)
-    {
-        var scewinDir = Path.GetDirectoryName(scewinExePath) ?? Environment.CurrentDirectory;
-        var sb = new StringBuilder();
-        sb.AppendLine("@echo off");
-        sb.AppendLine("chcp 65001 >nul");
-        sb.AppendLine($"cd /d \"{scewinDir}\"");
-        sb.AppendLine($"\"{scewinExePath}\" {scewinArgs} > \"{logPath}\" 2>&1");
-        sb.AppendLine("exit /b %errorlevel%");
-        return sb.ToString();
-    }
-
-    private static async Task<ScewinRunResult> RunElevatedAsync(string scewinExePath, string scewinArgs, string targetFile)
-    {
-        if (!File.Exists(scewinExePath))
-        {
-            return new ScewinRunResult(false, -1, $"SCEWIN executable not found at: {scewinExePath}", null);
-        }
-
-        var workDir = Path.Combine(Path.GetTempPath(), $"NvramEditor_{Guid.NewGuid():N}");
-        Directory.CreateDirectory(workDir);
-        var scriptPath = Path.Combine(workDir, "run_scewin.cmd");
-        var logPath = Path.Combine(workDir, "scewin.log");
-
         try
         {
-            var script = BuildWrapperScript(scewinExePath, scewinArgs, logPath);
-            await File.WriteAllTextAsync(scriptPath, script, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+            if (!File.Exists(scewinExe))
+                return new ScewinRunResult(false, -1, $"SCEWIN executable not found at: {scewinExe}", null);
 
-            var psi = new ProcessStartInfo
-            {
-                FileName = "cmd.exe",
-                Arguments = $"/c \"{scriptPath}\"",
-                UseShellExecute = true,
-                Verb = "runas",
-                WindowStyle = ProcessWindowStyle.Hidden,
-                CreateNoWindow = true
-            };
+            scewinExe = Path.GetFullPath(scewinExe);
+            targetPath = Path.GetFullPath(targetPath);
+            Directory.CreateDirectory(Path.GetDirectoryName(targetPath)!);
 
-            using var proc = Process.Start(psi);
-            if (proc is null)
-            {
-                return new ScewinRunResult(false, -1, "Failed to launch SCEWIN process.", null);
-            }
-
-            await proc.WaitForExitAsync();
-
-            var logText = File.Exists(logPath)
-                ? await File.ReadAllTextAsync(logPath, Encoding.UTF8)
-                : string.Empty;
-
-            var ok = proc.ExitCode == 0;
-            if (!ok && !HasAmiDriver(scewinExePath))
-            {
-                logText = $"{logText.Trim()}\n\nHint: amifldrv64.sys was not found next to {Path.GetFileName(scewinExePath)}. Make sure the AMI driver file is in the same folder.".Trim();
-            }
-
-            return new ScewinRunResult(ok, proc.ExitCode, logText.Trim(), targetFile);
+            var result = await RunWorkerAsync<ScewinRunResult>("export", scewinExe, targetPath);
+            if (result is null)
+                return new ScewinRunResult(false, -1, "The elevated helper returned no valid result. The export cannot be trusted.", null);
+            return result.Success ? result : result with { OutputLog = AddDriverHint(result.OutputLog, scewinExe) };
         }
-        catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode == 1223)
+        catch (Win32Exception ex) when (ex.NativeErrorCode == UacDeclined)
         {
-            return new ScewinRunResult(false, 1223, "Administrator permission was cancelled (UAC prompt declined).", null);
+            return new ScewinRunResult(false, UacDeclined, UacDeclinedText, null);
         }
         catch (Exception ex)
         {
             return new ScewinRunResult(false, -1, ex.Message, null);
+        }
+    }
+
+    /// <summary>One elevated run: back up the live BIOS, check that the document belongs to it, then import.</summary>
+    public static async Task<BiosApplyResult> ApplyToBiosAsync(string scewinExe, NvramDocument doc, bool ignoreCrcMismatch = false)
+    {
+        try
+        {
+            if (!File.Exists(scewinExe))
+                return NotStarted($"SCEWIN executable not found at: {scewinExe}");
+
+            var invalid = doc.InvalidQuestions.Select(q => q.SetupQuestion).ToList();
+            if (invalid.Count > 0)
+                return NotStarted($"These settings have invalid values: {string.Join(", ", invalid)}");
+
+            scewinExe = Path.GetFullPath(scewinExe);
+            Directory.CreateDirectory(ExtractsDir);
+            Directory.CreateDirectory(BackupsDir);
+            var importPath = NewStampedPath(ExtractsDir, "apply");
+            var backupPath = NewStampedPath(BackupsDir, "bios_backup");
+            ScewinWriter.SaveFile(doc, importPath);
+            var sha256 = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(importPath)));
+
+            var result = await RunWorkerAsync<BiosApplyResult>("apply", scewinExe, importPath, sha256, backupPath,
+                ignoreCrcMismatch ? "ignore-crc" : "check-crc");
+            if (result is null)
+            {
+                return new BiosApplyResult(BiosApplyStatus.ImportFailed, -1,
+                    "The elevated helper returned no valid result. It is unknown whether the BIOS was written. Export the BIOS again to check before you restart.",
+                    File.Exists(backupPath) ? backupPath : null, false);
+            }
+
+            return result.Status is BiosApplyStatus.BackupFailed or BiosApplyStatus.ImportFailed
+                ? result with { OutputLog = AddDriverHint(result.OutputLog, scewinExe) }
+                : result;
+        }
+        catch (Win32Exception ex) when (ex.NativeErrorCode == UacDeclined)
+        {
+            return new BiosApplyResult(BiosApplyStatus.Cancelled, UacDeclined, UacDeclinedText, null, false);
+        }
+        catch (Exception ex)
+        {
+            return NotStarted(ex.Message);
+        }
+
+        static BiosApplyResult NotStarted(string log) => new(BiosApplyStatus.NotStarted, -1, log, null, false);
+    }
+
+    private const int UacDeclined = 1223;
+    private const string UacDeclinedText = "Administrator permission was cancelled (UAC prompt declined).";
+
+    /// <summary>Throws only when the worker did not start. Null when it started but left no valid result.</summary>
+    private static async Task<T?> RunWorkerAsync<T>(string command, params string[] args) where T : class
+    {
+        var workDir = Directory.CreateTempSubdirectory("NvramEditor_").FullName;
+        try
+        {
+            var resultPath = Path.Combine(workDir, "result.json");
+            var psi = new ProcessStartInfo(Environment.ProcessPath!)
+            {
+                UseShellExecute = true,
+                Verb = "runas",
+                WindowStyle = ProcessWindowStyle.Hidden
+            };
+            foreach (var arg in (string[])[BiosWorker.Flag, command, .. args, resultPath])
+                psi.ArgumentList.Add(arg);
+
+            using var worker = Process.Start(psi) ?? throw new Win32Exception("The elevated helper did not start.");
+            try
+            {
+                await worker.WaitForExitAsync();
+                return worker.ExitCode == 0
+                    ? JsonSerializer.Deserialize<T>(await File.ReadAllTextAsync(resultPath), BiosWorker.ResultJson)
+                    : null;
+            }
+            catch
+            {
+                return null;
+            }
         }
         finally
         {
             try { Directory.Delete(workDir, recursive: true); } catch { }
         }
     }
+
+    private static string NewStampedPath(string dir, string prefix)
+    {
+        var stem = Path.Combine(dir, $"{prefix}_{DateTime.Now:yyyyMMdd_HHmmss}");
+        var path = stem + ".txt";
+        for (var n = 1; File.Exists(path); n++)
+            path = $"{stem}_{n}.txt";
+        return path;
+    }
+
+    private static string AddDriverHint(string log, string scewinExe) => HasAmiDriver(scewinExe)
+        ? log
+        : BiosWorker.Join(log, $"Hint: amifldrv64.sys was not found next to {Path.GetFileName(scewinExe)}. Make sure the AMI driver file is in the same folder.");
 }
