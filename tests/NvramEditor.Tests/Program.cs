@@ -6,6 +6,7 @@ Environment.SetEnvironmentVariable("OPENNVRAM_DATA_DIR",
 CoreTests.Run();
 BiosTests.Run();
 ViewModelTests.Run();
+ThemeTests.Run();
 
 Console.WriteLine($"\n{T.Passed} passed, {T.Failed} failed.");
 return T.Failed == 0 ? 0 : 1;

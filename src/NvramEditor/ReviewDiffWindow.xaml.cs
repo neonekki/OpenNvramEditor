@@ -85,7 +85,7 @@ public partial class ReviewDiffWindow : Window
     protected override void OnSourceInitialized(EventArgs e)
     {
         base.OnSourceInitialized(e);
-        Ui.ApplyDarkTitleBar(this);
+        Ui.ApplyWindowFrame(this);
     }
 
     private void LoadSessionChanges()

@@ -2,22 +2,40 @@ using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Windows;
+using System.Windows.Controls;
 using System.Windows.Data;
 using System.Windows.Interop;
+using System.Windows.Media;
+using System.Windows.Shell;
 using NvramEditor.ViewModels;
 
 namespace NvramEditor;
 
 internal static class Ui
 {
-    /// <summary>Colors the native title bar. Unsupported attributes on older Windows return an error code and change nothing.</summary>
-    public static void ApplyDarkTitleBar(Window window)
+    /// <summary>Makes the native frame follow the theme. Unsupported attributes on older Windows return an error code and change nothing.</summary>
+    public static void ApplyWindowFrame(Window window)
     {
         var hwnd = new WindowInteropHelper(window).Handle;
-        var dark = 1;
-        DwmSetWindowAttribute(hwnd, 20, ref dark, sizeof(int)); // DWMWA_USE_IMMERSIVE_DARK_MODE
-        var caption = 0x000D0B0B; // BGR of the BgWindow brush
-        DwmSetWindowAttribute(hwnd, 35, ref caption, sizeof(int)); // DWMWA_CAPTION_COLOR, Windows 11
+        if (hwnd == 0) return;
+
+        SetAttribute(20, Theme.Current == ThemeKind.Light ? 0 : 1); // DWMWA_USE_IMMERSIVE_DARK_MODE
+        if (WindowChrome.GetWindowChrome(window) is null)
+        {
+            var color = ((SolidColorBrush)window.FindResource("BgLayer")).Color;
+            SetAttribute(35, color.R | color.G << 8 | color.B << 16); // DWMWA_CAPTION_COLOR, Windows 11
+            return;
+        }
+
+        SetAttribute(33, 2); // DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND
+        var mica = Theme.Current != ThemeKind.Oled;
+        var supported = SetAttribute(38, mica ? 2 : 1); // DWMWA_SYSTEMBACKDROP_TYPE: Mica or none
+        if (mica && supported)
+            window.Background = Brushes.Transparent;
+        else
+            window.SetResourceReference(Control.BackgroundProperty, "BgWindow");
+
+        bool SetAttribute(int attribute, int value) => DwmSetWindowAttribute(hwnd, attribute, ref value, sizeof(int)) == 0;
     }
 
     /// <summary>The clipboard throws while another app holds it.</summary>

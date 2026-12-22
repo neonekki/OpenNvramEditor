@@ -37,12 +37,6 @@ public partial class MainWindow : Window
         };
     }
 
-    protected override void OnSourceInitialized(EventArgs e)
-    {
-        base.OnSourceInitialized(e);
-        Ui.ApplyDarkTitleBar(this);
-    }
-
     private void Window_Closing(object? sender, CancelEventArgs e)
     {
         if (_vm.IsBusy)
@@ -607,8 +601,12 @@ public partial class MainWindow : Window
     {
         // The inspector shows token and offset too, so a narrow grid gives the space to names and values.
         var visibility = e.NewSize.Width >= 580 ? Visibility.Visible : Visibility.Collapsed;
+        if (TokenColumn.Visibility == visibility) return;
         TokenColumn.Visibility = visibility;
         OffsetColumn.Visibility = visibility;
+        // The grid does not share out the freed space until a star width is set again.
+        foreach (var column in QuestionsGrid.Columns.Where(c => c.Width.IsStar))
+            column.Width = new DataGridLength(column.Width.Value, DataGridLengthUnitType.Star);
     }
 
     private void ContextPin_Click(object sender, RoutedEventArgs e)

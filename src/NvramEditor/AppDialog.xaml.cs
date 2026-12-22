@@ -13,7 +13,7 @@ public partial class AppDialog : Window
 
     private AppDialog() => InitializeComponent();
 
-    /// <param name="danger">Gives Cancel the focus and Enter, and colors the confirm button red.</param>
+    /// <param name="danger">Gives Cancel the focus and Enter, and colors the text of the confirm button red.</param>
     public static DialogChoice Ask(
         Window? owner, string title, string message, string confirm,
         string cancel = "Cancel", string? alternative = null,
@@ -75,7 +75,7 @@ public partial class AppDialog : Window
     protected override void OnSourceInitialized(EventArgs e)
     {
         base.OnSourceInitialized(e);
-        Ui.ApplyDarkTitleBar(this);
+        Ui.ApplyWindowFrame(this);
     }
 
     private void Confirm_Click(object sender, RoutedEventArgs e) => CloseWith(DialogChoice.Confirm);

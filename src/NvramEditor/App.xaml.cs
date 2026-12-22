@@ -23,6 +23,7 @@ public partial class App : Application
 
         try
         {
+            Theme.Refresh();
             MainWindow = new MainWindow(e.Args.FirstOrDefault());
             MainWindow.Show();
         }
